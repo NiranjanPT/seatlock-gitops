@@ -1,0 +1,122 @@
+{{- if and .Values.infra.enabled .Values.infra.postgres.enabled }}
+{{- $c := dict "ctx" $ "component" "postgres" }}
+{{- $pg := .Values.infra.postgres }}
+# PostgreSQL: one instance, one database per service (authdb, catalogdb, bookingdb). Dev only; P16+ may use a
+# managed database (infra.postgres.enabled=false + endpoints.postgresHost).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+data:
+  init.sql: |
+    {{- .Files.Get "files/postgres-init.sql" | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+      annotations:
+        checksum/init: {{ .Files.Get "files/postgres-init.sql" | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The image's "postgres" user (uid/gid 70 in the alpine image): the entrypoint then skips its root-only steps
+      {{- include "seatlock.podSecurityContext" (dict "uid" 70 "gid" 70 "fsGroup" true) | nindent 6 }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: postgres
+          image: {{ $pg.image }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.db.name }}, key: DB_USERNAME}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.db.name }}, key: DB_PASSWORD}
+          # -h 127.0.0.1 forces TCP: during first-boot init the server only listens on the socket, so readiness
+          # stays false until init.sql has run; bookingdb proves the databases exist (as compose's healthcheck)
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\" -d bookingdb"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -h 127.0.0.1 -U \"$POSTGRES_USER\""]
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml $pg.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          volumeMounts:
+            # PostgreSQL 18 keeps its data under /var/lib/postgresql/<major>/docker: mount the parent
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: run
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.infra.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pg.storage }}
+{{- end }}

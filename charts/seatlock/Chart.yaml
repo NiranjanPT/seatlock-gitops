@@ -1,0 +1,15 @@
+apiVersion: v2
+name: seatlock
+description: >-
+  SeatLock: the five Spring Boot services, the nginx web front end and (for development) the infrastructure they
+  need: PostgreSQL, Redis, Kafka (KRaft), MinIO and Mailpit. Deployed by ArgoCD from this repository (GitOps).
+type: application
+# The chart's own version: bump it when the templates change. The images' version is values `global.image.tag`
+# (a commit sha), which the CI pipeline sets in values-dev.yaml.
+version: 0.1.0
+appVersion: "0.1.0-SNAPSHOT"
+kubeVersion: ">=1.33.0-0"
+home: https://github.com/NiranjanPT/seatlock
+sources:
+  - https://github.com/NiranjanPT/seatlock
+  - https://github.com/NiranjanPT/seatlock-gitops

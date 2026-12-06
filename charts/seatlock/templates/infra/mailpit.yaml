@@ -1,0 +1,80 @@
+{{- if and .Values.infra.enabled .Values.infra.mailpit.enabled }}
+{{- $c := dict "ctx" $ "component" "mailpit" }}
+{{- $mp := .Values.infra.mailpit }}
+# Mailpit: a fake SMTP server with a web inbox (dev only). notification-service sends here on 1025.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailpit
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: smtp
+      port: 1025
+      targetPort: smtp
+    - name: http
+      port: 8025
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailpit
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The image runs as root by default; Mailpit (a static binary) needs nothing of it: "nobody"
+      {{- include "seatlock.podSecurityContext" (dict "uid" 65534 "gid" 65534 "fsGroup" false) | nindent 6 }}
+      containers:
+        - name: mailpit
+          image: {{ $mp.image }}
+          ports:
+            - name: smtp
+              containerPort: 1025
+            - name: http
+              containerPort: 8025
+          env:
+            - {name: MP_MAX_MESSAGES, value: "500"}
+            - {name: MP_SMTP_AUTH_ACCEPT_ANY, value: "1"}
+            - {name: MP_SMTP_AUTH_ALLOW_INSECURE, value: "1"}
+          readinessProbe:
+            exec:
+              command: ["/mailpit", "readyz"]
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: smtp
+            periodSeconds: 20
+          resources:
+            {{- toYaml $mp.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          volumeMounts:
+            # Its temporary message database
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+{{- end }}

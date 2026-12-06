@@ -1,0 +1,75 @@
+{{- if and .Values.infra.enabled .Values.infra.redis.enabled }}
+{{- $c := dict "ctx" $ "component" "redis" }}
+{{- $r := .Values.infra.redis }}
+# Redis: seat locks (SET NX EX), catalog cache, rate limits, STOMP fan-out (pub/sub). No persistence: locks live
+# 5 minutes and the database (@Version + sweeper) is the source of truth, so a restart loses nothing that matters.
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    # Never two Redis at once: the apps would split their locks between them
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The image's "redis" user (uid 999, gid 1000)
+      {{- include "seatlock.podSecurityContext" (dict "uid" 999 "gid" 1000 "fsGroup" false) | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ $r.image }}
+          # noeviction: when memory is full Redis must refuse writes, never silently evict a seat lock
+          args: ["redis-server", "--save", "", "--appendonly", "no",
+                 "--maxmemory", "{{ $r.maxmemory }}", "--maxmemory-policy", "noeviction"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "redis-cli ping | grep -q PONG"]
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: redis
+            periodSeconds: 15
+          resources:
+            {{- toYaml $r.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 16Mi
+{{- end }}

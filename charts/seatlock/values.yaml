@@ -1,0 +1,307 @@
+# Default values for the seatlock chart. Every environment has its own file on top of this one:
+#   values-dev.yaml  minikube (images from the local Nexus, TLS on seatlock.local, infra in the cluster)
+#   values-aws.yaml  k3s on EC2 (P16; a skeleton until then)
+# Nothing secret is ever in these files: the chart only names Secrets that exist in the namespace beforehand
+# (`secrets` below; created by seatlock/scripts/k8s-secrets.sh, External Secrets from P17).
+
+global:
+  image:
+    # <registry>/<prefix>/<repository>:<tag>, e.g. nexus:8092/seatlock/gateway:72a02cd
+    registry: localhost:8092
+    prefix: seatlock
+    # The commit sha of a green main build. Required: the CI pipeline sets it in values-<env>.yaml (gitops bump).
+    # Never a moving tag like main-latest: a sha names exactly one image, so a rollback is a git revert.
+    tag: ""
+    # IfNotPresent is safe because the tag is immutable (a sha)
+    pullPolicy: IfNotPresent
+  # Names of existing kubernetes.io/dockerconfigjson Secrets for the registry
+  imagePullSecrets: []
+
+# The URL users open. Everything browser-facing is derived from this ONE value:
+#   - the web Ingress host,
+#   - PUBLIC_HOST in nginx's CSP (ws:// and wss:// for the STOMP socket),
+#   - REFRESH_COOKIE_SECURE (true when the scheme is https: the refresh cookie then only travels over TLS),
+#   - the default of `allowedOrigins`.
+publicUrl: http://seatlock.local
+
+# Browser origins allowed to call the API cross-origin, open the WebSocket and upload to S3/MinIO. ONE list feeds the
+# gateway's CORS_ALLOWED_ORIGINS, booking's WS_ALLOWED_ORIGINS and MinIO's CORS. Empty = [publicUrl] (same origin).
+allowedOrigins: []
+
+s3:
+  # Where the BROWSER reaches the object store: presigned poster URLs are signed for this host (SigV4 signs the
+  # Host header), and it is allowed in nginx's CSP (img-src, connect-src). Empty = the same as `endpoint`.
+  publicEndpoint: ""
+  # Where catalog-service itself talks to S3/MinIO, inside the cluster. Empty = the AWS SDK default (real S3).
+  endpoint: http://minio:9000
+  bucket: posters
+  region: us-east-1
+  pathStyle: true
+
+# Existing Secrets and their keys (never created by this chart)
+secrets:
+  jwt:
+    name: seatlock-jwt          # JWT_SECRET: one HS256 key for gateway, auth, catalog and booking (Decision 6)
+  db:
+    name: seatlock-db           # DB_USERNAME, DB_PASSWORD (also PostgreSQL's superuser in the dev infra)
+  s3:
+    name: seatlock-s3           # S3_ACCESS_KEY, S3_SECRET_KEY (also MinIO's root user in the dev infra)
+  admin:
+    name: seatlock-admin        # ADMIN_EMAIL, ADMIN_PASSWORD: the bootstrap admin (Decision 10)
+
+# Where the services find their infrastructure. The defaults are the in-chart infra Services below; with
+# infra.enabled=false (managed services) point these at them.
+endpoints:
+  postgresHost: postgres
+  postgresPort: 5432
+  redisHost: redis
+  redisPort: 6379
+  kafkaBootstrap: kafka:9092
+  mailHost: mailpit
+  mailPort: 1025
+  # Replication factor of the topics the services create (KafkaAdmin NewTopics): 1 for a single broker
+  kafkaTopicReplicas: 1
+
+# ---------------------------------------------------------------------------------------------------------- apps
+# The six workloads. Common settings per kind (java | web) live in the templates; here only what differs.
+# Memory: request = limit (a JVM's heap does not shrink, so the scheduler must reserve all of it). Limits are the
+# P12 measurements: RSS x 1.25, rounded to 32 MB, and heap max (50 % of the limit, image JAVA_OPTS) + non-heap +
+# thread stacks must fit. CPU: a request for scheduling (and the HPA), a limit so one JVM cannot starve the node.
+apps:
+  gateway:
+    enabled: true
+    kind: java
+    image:
+      repository: gateway
+      tag: ""                   # empty = global.image.tag
+    port: 8080
+    replicas: 1
+    resources:
+      requests: {cpu: 100m, memory: 352Mi}
+      limits: {cpu: "1", memory: 352Mi}
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    # Extra plain environment variables (strings), e.g. RATE_LIMIT_DEFAULT_REPLENISH
+    env: {}
+
+  auth-service:
+    enabled: true
+    kind: java
+    image:
+      repository: auth-service
+      tag: ""
+    port: 8081
+    replicas: 1
+    resources:
+      requests: {cpu: 100m, memory: 384Mi}
+      limits: {cpu: "1", memory: 384Mi}
+    pdb:
+      enabled: false
+    env: {}
+
+  catalog-service:
+    enabled: true
+    kind: java
+    image:
+      repository: catalog-service
+      tag: ""
+    port: 8082
+    replicas: 1
+    resources:
+      requests: {cpu: 100m, memory: 512Mi}
+      limits: {cpu: "1", memory: 512Mi}
+    pdb:
+      enabled: false
+    env: {}
+
+  booking-service:
+    enabled: true
+    kind: java
+    image:
+      repository: booking-service
+      tag: ""
+    port: 8083
+    # Ignored while autoscaling is enabled: the Deployment then has no `replicas` field, so ArgoCD and the HPA never
+    # fight over it. Two or more replicas are safe: the hold sweeper relies on @Version (one replica wins), the
+    # outbox relay on SELECT ... FOR UPDATE SKIP LOCKED, and seat updates reach every replica's STOMP clients through
+    # Redis pub/sub.
+    replicas: 1
+    autoscaling:
+      enabled: true
+      minReplicas: 1
+      maxReplicas: 2
+      # Average CPU as a percentage of the CPU REQUEST (250m): scale out above ~175m per pod
+      targetCPUUtilizationPercentage: 70
+      # How long the load must stay low before scaling in (Kubernetes' default is 300 s)
+      scaleDownStabilizationSeconds: 60
+    resources:
+      requests: {cpu: 250m, memory: 576Mi}
+      limits: {cpu: "1", memory: 576Mi}
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    env: {}
+
+  notification-service:
+    enabled: true
+    kind: java
+    image:
+      repository: notification-service
+      tag: ""
+    port: 8084
+    replicas: 1
+    resources:
+      requests: {cpu: 50m, memory: 352Mi}
+      limits: {cpu: "1", memory: 352Mi}
+    pdb:
+      enabled: false
+    env: {}
+
+  web:
+    enabled: true
+    kind: web
+    image:
+      repository: frontend
+      tag: ""
+    port: 8080
+    replicas: 1
+    resources:
+      requests: {cpu: 20m, memory: 64Mi}
+      limits: {cpu: 200m, memory: 64Mi}
+    pdb:
+      enabled: false
+    env: {}
+
+# Settings shared by every Java service
+java:
+  # Spring's graceful shutdown waits up to 20 s for in-flight requests; Kubernetes sends SIGKILL after this
+  terminationGracePeriodSeconds: 30
+  # Before SIGTERM: give the endpoint controller and the ingress time to stop sending new requests to this pod
+  preStopSleepSeconds: 5
+  # /tmp: Tomcat's work dir, JVM perf data, Netty's native library (needs exec). In memory, counted in the limit.
+  tmpSizeLimit: 64Mi
+  probes:
+    # Six JVMs start at once on a small node; the startup probe holds liveness off until the app is up
+    startup:
+      periodSeconds: 5
+      failureThreshold: 36      # 3 minutes
+    liveness:
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+# ---------------------------------------------------------------------------------------------------------- ingress
+ingress:
+  enabled: true
+  className: nginx
+  # Name of a kubernetes.io/tls Secret for every host below; empty = plain http
+  tlsSecretName: ""
+  # Annotations per Ingress, so each path gets its own body size and timeouts (ingress-nginx annotations by
+  # default; another controller needs its own in values-<env>.yaml).
+  web:
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+  api:
+    annotations:
+      # Same as the gateway's MAX_REQUEST_SIZE
+      nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+      # Above the gateway's own 10 s backend timeout, so the gateway answers with a proper 504 problem first
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+  ws:
+    annotations:
+      # A STOMP socket stays open for the whole visit; heart-beats every 10 s keep it alive. ingress-nginx forwards
+      # the HTTP/1.1 Upgrade itself.
+      nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+      nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+      nginx.ingress.kubernetes.io/proxy-body-size: "1m"
+  s3:
+    # The browser's presigned PUT of a poster (catalog allows up to 5 MB)
+    annotations:
+      nginx.ingress.kubernetes.io/proxy-body-size: "6m"
+  mail:
+    # Mailpit's web UI (dev only). Host empty = no Ingress.
+    host: ""
+    annotations: {}
+
+# ---------------------------------------------------------------------------------------------------------- policies
+serviceMonitor:
+  # Needs the ServiceMonitor CRD from kube-prometheus-stack (P15). Prometheus selects monitors by this label.
+  enabled: false
+  labels:
+    release: monitoring
+  interval: 30s
+
+networkPolicy:
+  # Default deny (ingress and egress) plus exactly the flows SeatLock uses. Only meaningful where the CNI enforces
+  # NetworkPolicy: minikube's default CNI (kindnet) ignores them, k3s enforces them.
+  enabled: false
+  # Namespace of the ingress controller (ingress-nginx on minikube; kube-system for k3s' Traefik)
+  ingressControllerNamespace: ingress-nginx
+  # Namespace of the cluster DNS (kube-dns / CoreDNS)
+  dnsNamespace: kube-system
+  # Prometheus (P15), allowed to scrape every pod's port when set
+  monitoringNamespace: ""
+  # A namespace whose pods may call the apps directly (load tests, P18), when set
+  loadTestNamespace: ""
+  # Extra egress for catalog-service, e.g. real S3 over 443 on AWS: a list of NetworkPolicyEgressRule
+  catalogExtraEgress: []
+
+# ---------------------------------------------------------------------------------------------------------- infra
+# Development infrastructure inside the cluster. A managed service replaces a component by switching it off and
+# pointing `endpoints` (and `s3.endpoint`) at it. Never Bitnami: official images, the same as docker-compose.yml.
+infra:
+  enabled: true
+  storageClassName: ""          # "" = the cluster's default StorageClass
+
+  postgres:
+    enabled: true
+    image: postgres:18.7-alpine3.24
+    storage: 1Gi
+    resources:
+      requests: {cpu: 100m, memory: 256Mi}
+      limits: {cpu: "1", memory: 512Mi}
+
+  redis:
+    enabled: true
+    image: redis:8.12.0-alpine3.23
+    # noeviction: when full, Redis must refuse writes, never evict a seat lock
+    maxmemory: 96mb
+    resources:
+      requests: {cpu: 50m, memory: 128Mi}
+      limits: {cpu: 500m, memory: 128Mi}
+
+  kafka:
+    enabled: true
+    image: apache/kafka:4.4.0
+    # Fixed, so the data volume stays valid across restarts (kafka-storage.sh random-uuid)
+    clusterId: 8q70N7L2TJimmS8E1owgoQ
+    heap: 384m
+    storage: 2Gi
+    resources:
+      requests: {cpu: 100m, memory: 768Mi}
+      limits: {cpu: "1", memory: 768Mi}
+
+  minio:
+    enabled: true
+    # Built from source (seatlock/infra/minio, Decision 8) and pushed to the registry; registry from global.image
+    repository: minio
+    tag: "2025-10-15"
+    storage: 2Gi
+    resources:
+      requests: {cpu: 50m, memory: 256Mi}
+      limits: {cpu: "1", memory: 256Mi}
+    # Creates the bucket (only the bucket, never data) after each sync; idempotent
+    bucketInit:
+      image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+
+  mailpit:
+    enabled: true
+    image: axllent/mailpit:v1.34.1
+    resources:
+      requests: {cpu: 20m, memory: 64Mi}
+      limits: {cpu: 200m, memory: 64Mi}

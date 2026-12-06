@@ -1,0 +1,156 @@
+{{- if and .Values.infra.enabled .Values.infra.minio.enabled }}
+{{- $c := dict "ctx" $ "component" "minio" }}
+{{- $m := .Values.infra.minio }}
+# MinIO: S3-compatible storage for posters, built from source (seatlock/infra/minio, Decision 8: upstream images are
+# no longer pullable) and pushed to the registry once (seatlock/scripts/k8s-push-minio.sh). On AWS: real S3.
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: s3
+      port: 9000
+      targetPort: s3
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  serviceName: minio
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with include "seatlock.imagePullSecrets" $ }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      # The image's "minio" user (uid/gid 10001)
+      {{- include "seatlock.podSecurityContext" (dict "uid" 10001 "gid" 10001 "fsGroup" true) | nindent 6 }}
+      containers:
+        - name: minio
+          image: {{ include "seatlock.image" (dict "ctx" $ "repository" $m.repository "tag" $m.tag) }}
+          imagePullPolicy: {{ .Values.global.image.pullPolicy }}
+          args: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+          ports:
+            - name: s3
+              containerPort: 9000
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.s3.name }}, key: S3_ACCESS_KEY}
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.s3.name }}, key: S3_SECRET_KEY}
+            # CORS for the browser's presigned PUT: only our own origins (MinIO's default is "*")
+            - name: MINIO_API_CORS_ALLOW_ORIGIN
+              value: {{ include "seatlock.allowedOrigins" . | quote }}
+          readinessProbe:
+            httpGet: {path: /minio/health/ready, port: s3}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /minio/health/live, port: s3}
+            periodSeconds: 15
+          resources:
+            {{- toYaml $m.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          volumeMounts:
+            # MinIO's data and its HOME (the image sets HOME=/data)
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.infra.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $m.storage }}
+---
+# Creates the bucket, never any data (Decision 10). A Helm post-install/post-upgrade hook, which ArgoCD runs as a
+# PostSync hook: after every sync, once everything is Healthy. Idempotent (HEAD first), so running it on every sync
+# costs a second. curl signs the S3 requests itself (--aws-sigv4), so no 670 MB AWS CLI image is needed.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-bucket-init
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "minio-bucket-init") | nindent 4 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    # Removed before the next run; a successful run is removed at once (a failed one stays for its logs)
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" "minio-bucket-init") | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # curl needs nothing of the image's named user: "nobody", numeric so runAsNonRoot can verify it
+      {{- include "seatlock.podSecurityContext" (dict "uid" 65534 "gid" 65534 "fsGroup" false) | nindent 6 }}
+      containers:
+        - name: bucket-init
+          image: {{ $m.bucketInit.image }}
+          env:
+            - name: S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.s3.name }}, key: S3_ACCESS_KEY}
+            - name: S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.secrets.s3.name }}, key: S3_SECRET_KEY}
+            - {name: S3_URL, value: {{ printf "%s/%s" (trimSuffix "/" .Values.s3.endpoint) .Values.s3.bucket | quote }}}
+            - {name: S3_REGION, value: {{ .Values.s3.region | quote }}}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              # The credentials go into a curl config file, not onto the command line (visible in ps)
+              umask 077
+              printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY" > /tmp/curl.cfg
+              s3() { curl -sS -K /tmp/curl.cfg --aws-sigv4 "aws:amz:${S3_REGION}:s3" -o /tmp/body -w '%{http_code}' "$@"; }
+              status=$(s3 -I "$S3_URL")
+              if [ "$status" = 200 ]; then echo "bucket ${S3_URL##*/} already exists"; exit 0; fi
+              status=$(s3 -X PUT "$S3_URL")
+              if [ "$status" = 200 ]; then echo "bucket ${S3_URL##*/} created"; exit 0; fi
+              echo "creating the bucket failed: HTTP $status" >&2; cat /tmp/body >&2; exit 1
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 32Mi}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+{{- end }}

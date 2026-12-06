@@ -1,0 +1,55 @@
+{{- /*
+One Ingress per need, because an ingress controller's annotations (body size, timeouts) apply per Ingress:
+  web   /        -> web (the SPA, nginx)
+  api   /api     -> gateway (REST)
+  ws    /ws      -> gateway -> booking (STOMP WebSocket, long timeouts)
+  s3    <s3 host>   -> minio (the browser's presigned poster PUT/GET; dev only, real S3 on AWS)
+  mail  <mail host> -> mailpit's web inbox (dev only)
+The Host header reaches the backends unchanged: the gateway sees the browser's origin, and MinIO verifies the SigV4
+signature catalog made for the public S3 host.
+*/}}
+{{- if .Values.ingress.enabled }}
+{{- $host := include "seatlock.publicHostname" . }}
+{{- $tls := .Values.ingress.tlsSecretName }}
+{{- $routes := list
+      (dict "name" "web" "host" $host "path" "/" "service" "web" "port" 8080 "annotations" .Values.ingress.web.annotations)
+      (dict "name" "api" "host" $host "path" "/api" "service" "gateway" "port" 8080 "annotations" .Values.ingress.api.annotations)
+      (dict "name" "ws" "host" $host "path" "/ws" "service" "gateway" "port" 8080 "annotations" .Values.ingress.ws.annotations) }}
+{{- if and .Values.infra.enabled .Values.infra.minio.enabled .Values.s3.publicEndpoint }}
+{{- $routes = append $routes (dict "name" "s3" "host" (include "seatlock.s3PublicHostname" .) "path" "/" "service" "minio" "port" 9000 "annotations" .Values.ingress.s3.annotations) }}
+{{- end }}
+{{- if and .Values.infra.enabled .Values.infra.mailpit.enabled .Values.ingress.mail.host }}
+{{- $routes = append $routes (dict "name" "mail" "host" .Values.ingress.mail.host "path" "/" "service" "mailpit" "port" 8025 "annotations" .Values.ingress.mail.annotations) }}
+{{- end }}
+{{- range $r := $routes }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: seatlock-{{ $r.name }}
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" (printf "ingress-%s" $r.name)) | nindent 4 }}
+  {{- with $r.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ $.Values.ingress.className }}
+  {{- if $tls }}
+  tls:
+    - hosts: [{{ $r.host | quote }}]
+      secretName: {{ $tls }}
+  {{- end }}
+  rules:
+    - host: {{ $r.host | quote }}
+      http:
+        paths:
+          - path: {{ $r.path }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $r.service }}
+                port:
+                  number: {{ $r.port }}
+{{- end }}
+{{- end }}

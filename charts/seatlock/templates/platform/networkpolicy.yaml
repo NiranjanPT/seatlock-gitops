@@ -1,0 +1,147 @@
+{{- /*
+NetworkPolicies: deny everything (in and out) for every pod of the release, then allow exactly the flows SeatLock
+uses. Each flow is written ONCE below (client -> server:port) and becomes two rules: egress on the client and
+ingress on the server, because with default deny in both directions a connection needs both.
+
+Only enforced where the CNI implements NetworkPolicy (k3s: yes; minikube's default kindnet: no, so the default is
+networkPolicy.enabled=false and values-aws.yaml turns it on).
+*/}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy }}
+{{- $present := dict }}
+{{- range $name, $app := .Values.apps }}{{ if $app.enabled }}{{ $_ := set $present $name true }}{{ end }}{{ end }}
+{{- if .Values.infra.enabled }}
+{{- range $name := list "postgres" "redis" "kafka" "minio" "mailpit" }}
+{{- if (get $.Values.infra $name).enabled }}{{ $_ := set $present $name true }}{{ end }}
+{{- end }}
+{{- if .Values.infra.minio.enabled }}{{ $_ := set $present "minio-bucket-init" true }}{{ end }}
+{{- end }}
+{{- /* client -> server:port. Only flows whose two ends are both deployed are rendered. */}}
+{{- $flows := list
+      (dict "from" "web" "to" "gateway" "port" 8080)
+      (dict "from" "gateway" "to" "auth-service" "port" 8081)
+      (dict "from" "gateway" "to" "catalog-service" "port" 8082)
+      (dict "from" "gateway" "to" "booking-service" "port" 8083)
+      (dict "from" "gateway" "to" "redis" "port" 6379)
+      (dict "from" "auth-service" "to" "postgres" "port" 5432)
+      (dict "from" "catalog-service" "to" "postgres" "port" 5432)
+      (dict "from" "catalog-service" "to" "redis" "port" 6379)
+      (dict "from" "catalog-service" "to" "minio" "port" 9000)
+      (dict "from" "booking-service" "to" "postgres" "port" 5432)
+      (dict "from" "booking-service" "to" "redis" "port" 6379)
+      (dict "from" "booking-service" "to" "kafka" "port" 9092)
+      (dict "from" "booking-service" "to" "catalog-service" "port" 8082)
+      (dict "from" "notification-service" "to" "kafka" "port" 9092)
+      (dict "from" "notification-service" "to" "redis" "port" 6379)
+      (dict "from" "notification-service" "to" "mailpit" "port" 1025)
+      (dict "from" "kafka" "to" "kafka" "port" 9092)
+      (dict "from" "minio-bucket-init" "to" "minio" "port" 9000) }}
+{{- /* Entry points from the ingress controller's namespace */}}
+{{- $fromIngress := list (dict "to" "web" "port" 8080) (dict "to" "gateway" "port" 8080) (dict "to" "minio" "port" 9000) (dict "to" "mailpit" "port" 8025) }}
+{{- $egress := dict }}
+{{- $ingress := dict }}
+{{- range $f := $flows }}
+{{- if and (hasKey $present $f.from) (hasKey $present $f.to) }}
+{{- $_ := set $egress $f.from (append (get $egress $f.from | default list) $f) }}
+{{- $_ := set $ingress $f.to (append (get $ingress $f.to | default list) (dict "from" $f.from "port" $f.port "kind" "pod")) }}
+{{- end }}
+{{- end }}
+{{- range $e := $fromIngress }}
+{{- if hasKey $present $e.to }}
+{{- $_ := set $ingress $e.to (append (get $ingress $e.to | default list) (dict "namespace" $np.ingressControllerNamespace "port" $e.port "kind" "namespace")) }}
+{{- end }}
+{{- end }}
+{{- range $name, $app := $.Values.apps }}
+{{- if $app.enabled }}
+{{- if $np.monitoringNamespace }}
+{{- $_ := set $ingress $name (append (get $ingress $name | default list) (dict "namespace" $np.monitoringNamespace "port" $app.port "kind" "namespace")) }}
+{{- end }}
+{{- if and $np.loadTestNamespace (has $name (list "auth-service" "booking-service")) }}
+{{- $_ := set $ingress $name (append (get $ingress $name | default list) (dict "namespace" $np.loadTestNamespace "port" $app.port "kind" "namespace")) }}
+{{- end }}
+{{- end }}
+{{- end }}
+# Deny all traffic in both directions for every pod of this release; the policies below open exactly what is needed
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+# Every pod may ask the cluster DNS (Service names -> IPs); nothing else outside the namespace by default
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $np.dnsNamespace }}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+{{- range $component := keys $present | sortAlpha }}
+{{- $out := get $egress $component | default list }}
+{{- $in := get $ingress $component | default list }}
+{{- $extra := ternary $np.catalogExtraEgress list (eq $component "catalog-service") }}
+{{- if or $out $in $extra }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $component }}
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" $component) | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  # An empty list = nothing allowed in that direction
+  ingress: {{- if not $in }} []{{ end }}
+    {{- range $r := $in }}
+    - from:
+        {{- if eq $r.kind "pod" }}
+        - podSelector:
+            matchLabels:
+              {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" $r.from) | nindent 14 }}
+        {{- else }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $r.namespace }}
+        {{- end }}
+      ports:
+        - {protocol: TCP, port: {{ $r.port }}}
+    {{- end }}
+  egress: {{- if not (or $out $extra) }} []{{ end }}
+    {{- range $f := $out }}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" $f.to) | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: {{ $f.port }}}
+    {{- end }}
+    {{- with $extra }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

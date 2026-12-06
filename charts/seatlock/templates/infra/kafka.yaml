@@ -1,0 +1,113 @@
+{{- if and .Values.infra.enabled .Values.infra.kafka.enabled }}
+{{- $c := dict "ctx" $ "component" "kafka" }}
+{{- $k := .Values.infra.kafka }}
+# Kafka, single node in KRaft mode (no ZooKeeper): one process is broker and controller. Topics are NOT created here:
+# auto-creation is off, and booking and notification declare their topics (and the .DLT topics) as KafkaAdmin
+# NewTopics at start-up, exactly as with docker-compose. Sync wave -1 makes Kafka healthy before they start.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: kafka
+      port: 9092
+      targetPort: kafka
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "-1" | nindent 4 }}
+spec:
+  serviceName: kafka
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      automountServiceAccountToken: false
+      # Required here: the image turns EVERY KAFKA_* variable into broker config, and service links would add
+      # KAFKA_PORT=tcp://... for this very Service
+      enableServiceLinks: false
+      # The image's "appuser" (uid/gid 1000)
+      {{- include "seatlock.podSecurityContext" (dict "uid" 1000 "gid" 1000 "fsGroup" true) | nindent 6 }}
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: kafka
+          image: {{ $k.image }}
+          ports:
+            - name: kafka
+              containerPort: 9092
+            - name: controller
+              containerPort: 9093
+          env:
+            - {name: CLUSTER_ID, value: {{ $k.clusterId | quote }}}
+            - {name: KAFKA_NODE_ID, value: "1"}
+            - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+            - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@localhost:9093"}
+            - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: CONTROLLER}
+            - {name: KAFKA_LISTENERS, value: "PLAINTEXT://:9092,CONTROLLER://:9093"}
+            # Clients connect to what the broker advertises: the Service's full name (works from any namespace)
+            - name: KAFKA_ADVERTISED_LISTENERS
+              value: {{ printf "PLAINTEXT://%s:9092" (include "seatlock.fqdn" (dict "ctx" $ "name" "kafka")) | quote }}
+            - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT"}
+            - {name: KAFKA_INTER_BROKER_LISTENER_NAME, value: PLAINTEXT}
+            # One broker: every internal topic has replication factor 1
+            - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+            - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+            - {name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0"}
+            - {name: KAFKA_NUM_PARTITIONS, value: "3"}
+            # A typo'd topic name must fail, not silently create a topic
+            - {name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, value: "false"}
+            - {name: KAFKA_LOG_DIRS, value: /var/lib/kafka/data}
+            - {name: KAFKA_HEAP_OPTS, value: {{ printf "-Xms%s -Xmx%s" $k.heap $k.heap | quote }}}
+          # Asks the broker for its API versions: it is really serving, not just listening. The CLI is a JVM too,
+          # so it gets a tiny heap to stay inside the memory limit.
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "KAFKA_HEAP_OPTS=-Xmx64m /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: kafka
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          resources:
+            {{- toYaml $k.resources | nindent 12 }}
+          # The one exception to the read-only root filesystem: the image's start script writes the final
+          # server.properties into /opt/kafka/config, next to the shipped files it reads (an emptyDir there would
+          # hide them), and log4j writes /opt/kafka/logs. Still non-root, no capabilities, no privilege escalation.
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" false) | nindent 10 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/kafka/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- with .Values.infra.storageClassName }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $k.storage }}
+{{- end }}

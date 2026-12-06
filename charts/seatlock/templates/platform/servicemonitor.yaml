@@ -1,0 +1,28 @@
+{{- /* Prometheus scrapes every Java service's /actuator/prometheus. Needs the ServiceMonitor CRD, installed with
+       kube-prometheus-stack in P15; its Prometheus selects monitors by the label `release: monitoring`. */}}
+{{- if .Values.serviceMonitor.enabled }}
+{{- $java := list }}
+{{- range $name, $app := .Values.apps }}{{ if and $app.enabled (eq $app.kind "java") }}{{ $java = append $java $name }}{{ end }}{{ end }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: seatlock
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "seatlock-metrics") | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: {{ toJson $java }}
+      - key: app.kubernetes.io/instance
+        operator: In
+        values: [{{ .Release.Name | quote }}]
+  endpoints:
+    - port: http
+      path: /actuator/prometheus
+      interval: {{ .Values.serviceMonitor.interval }}
+{{- end }}

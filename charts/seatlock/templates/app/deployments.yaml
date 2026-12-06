@@ -1,0 +1,140 @@
+{{- /*
+The six app Deployments. Two kinds:
+  java  the Spring services: uid 10001, read-only root with an in-memory /tmp, Actuator probes
+  web   nginx with the SPA: uid 101, read-only root with emptyDirs for what its entrypoint writes, /healthz probes
+*/}}
+{{- range $name, $app := .Values.apps }}
+{{- if $app.enabled }}
+{{- $java := eq $app.kind "java" }}
+{{- $uid := ternary 10001 101 $java }}
+{{- $autoscaled := and $app.autoscaling $app.autoscaling.enabled }}
+{{- $envData := mergeOverwrite (include (printf "seatlock.env.%s" $name) $ | fromYaml | default dict) (deepCopy ($app.env | default dict)) }}
+{{- $secretEnv := include (printf "seatlock.secretEnv.%s" $name) $ | trim }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" $name) | nindent 4 }}
+  annotations:
+    {{- include "seatlock.syncWave" "0" | nindent 4 }}
+spec:
+  {{- if not $autoscaled }}
+  # With autoscaling the field is left out on purpose: the HPA owns it and ArgoCD has nothing to revert
+  replicas: {{ $app.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # One new pod at a time, and never fewer ready pods than wanted: memory on a small node stays predictable
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" $name) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" (dict "ctx" $ "component" $name) | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+      annotations:
+        # A changed ConfigMap changes this hash, and so rolls the pods (env is read only at start-up)
+        checksum/env: {{ toJson $envData | sha256sum }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      # No {SVC}_PORT/{SVC}_SERVICE_HOST variables for every Service in the namespace: they would collide with our
+      # own (REDIS_PORT) and with images that read their config from the environment (Kafka reads every KAFKA_*)
+      enableServiceLinks: false
+      {{- with include "seatlock.imagePullSecrets" $ }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      {{- include "seatlock.podSecurityContext" (dict "uid" $uid "gid" $uid "fsGroup" false) | nindent 6 }}
+      terminationGracePeriodSeconds: {{ ternary $.Values.java.terminationGracePeriodSeconds 15 $java }}
+      containers:
+        - name: {{ $name }}
+          image: {{ include "seatlock.image" (dict "ctx" $ "repository" $app.image.repository "tag" $app.image.tag) }}
+          imagePullPolicy: {{ $.Values.global.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $app.port }}
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ $name }}-env
+          {{- with $secretEnv }}
+          env:
+            {{- . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml $app.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+          lifecycle:
+            preStop:
+              exec:
+                # Keep serving while the endpoint is removed from the Service and the ingress (both asynchronous);
+                # SIGTERM (graceful shutdown) follows
+                command: ["sleep", "{{ $.Values.java.preStopSleepSeconds }}"]
+          {{- if $java }}
+          {{- $p := $.Values.java.probes }}
+          # Liveness and startup ask "is the JVM alive" (livenessState only); readiness also checks the database.
+          # A failed readiness only takes the pod out of the Service; a failed liveness restarts it.
+          startupProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: {{ $p.startup.periodSeconds }}
+            failureThreshold: {{ $p.startup.failureThreshold }}
+          livenessProbe:
+            httpGet: {path: /actuator/health/liveness, port: http}
+            periodSeconds: {{ $p.liveness.periodSeconds }}
+            timeoutSeconds: {{ $p.liveness.timeoutSeconds }}
+            failureThreshold: {{ $p.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet: {path: /actuator/health/readiness, port: http}
+            periodSeconds: {{ $p.readiness.periodSeconds }}
+            timeoutSeconds: {{ $p.readiness.timeoutSeconds }}
+            failureThreshold: {{ $p.readiness.failureThreshold }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          {{- else }}
+          # /healthz is answered by nginx itself (not proxied): "nginx serves", independent of the gateway
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          volumeMounts:
+            # The image's entrypoint renders the config templates here at start-up (envsubst)
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+            # pid file and temp files (client bodies, proxy buffers)
+            - name: tmp
+              mountPath: /tmp
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+          {{- end }}
+      volumes:
+        {{- if $java }}
+        - name: tmp
+          emptyDir:
+            # tmpfs (counted in the memory limit), like compose's tmpfs; mounted without noexec, which Netty needs
+            medium: Memory
+            sizeLimit: {{ $.Values.java.tmpSizeLimit }}
+        {{- else }}
+        - name: nginx-conf
+          emptyDir:
+            sizeLimit: 1Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: nginx-cache
+          emptyDir:
+            sizeLimit: 16Mi
+        {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,18 @@
+{{- /* Plain (non-secret) environment of each app; secrets are secretKeyRefs in the Deployment */}}
+{{- range $name, $app := .Values.apps }}
+{{- if $app.enabled }}
+{{- $env := include (printf "seatlock.env.%s" $name) $ | fromYaml | default dict }}
+{{- $env = mergeOverwrite $env (deepCopy ($app.env | default dict)) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-env
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" $name) | nindent 4 }}
+data:
+  {{- range $key := keys $env | sortAlpha }}
+  {{ $key }}: {{ get $env $key | toString | quote }}
+  {{- end }}
+{{- end }}
+{{- end }}
