@@ -1,0 +1,60 @@
+# AWS: k3s on EC2 (P16). A SKELETON until P16: it renders and validates (scripts/validate.sh), but nothing deploys
+# it yet. Every TODO(P16) is decided and wired in P16; P17 moves the secrets to AWS Secrets Manager (External Secrets).
+
+global:
+  image:
+    # TODO(P16): ECR; the pipeline pushes the same tags there. Pull access through the instance profile's ECR
+    # read-only role (k3s registries.yaml / a credential helper), so no pull secret.
+    registry: 969788248493.dkr.ecr.ap-southeast-2.amazonaws.com
+    # Set only after the manual prod approval in the pipeline (P16)
+    tag: "72a02cd"
+  imagePullSecrets: []
+
+# TODO(P16): http://<elastic-ip>.nip.io; 203.0.113.10 is a documentation address (RFC 5737). Plain http means the
+# refresh cookie is sent without "Secure" (derived from the scheme).
+publicUrl: http://203.0.113.10.nip.io
+
+s3:
+  # Real S3: no endpoint override, IAM role credentials (secrets.s3.name empty below)
+  endpoint: ""
+  # TODO(P16): the bucket's virtual-hosted URL, for the browser and the CSP
+  publicEndpoint: https://seatlock-posters-969788248493.s3.ap-southeast-2.amazonaws.com
+  bucket: seatlock-posters-969788248493
+  region: ap-southeast-2
+  pathStyle: false
+
+secrets:
+  s3:
+    # No static S3 keys on AWS: catalog-service uses the instance profile's role
+    name: ""
+
+ingress:
+  # k3s ships Traefik. TODO(P16): Traefik's equivalents of the body-size and WebSocket timeout annotations
+  # (a Buffering middleware, entry point timeouts); ingress-nginx annotations mean nothing to Traefik.
+  className: traefik
+  tlsSecretName: ""
+  web:
+    annotations: {}
+  api:
+    annotations: {}
+  ws:
+    annotations: {}
+  s3:
+    annotations: {}
+
+infra:
+  # TODO(P16): in-cluster PostgreSQL, Redis, Kafka and Mailpit on the k3s node first (cost), real S3 instead of MinIO
+  minio:
+    enabled: false
+
+# k3s enforces NetworkPolicy (its built-in network policy controller)
+networkPolicy:
+  enabled: true
+  ingressControllerNamespace: kube-system
+  # catalog-service -> S3 over HTTPS. TODO(P16): narrow to the S3 prefix list / a VPC endpoint
+  catalogExtraEgress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - {protocol: TCP, port: 443}

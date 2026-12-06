@@ -1,0 +1,33 @@
+# Development on minikube (ArgoCD application seatlock-dev, namespace seatlock-dev). Layered over values.yaml.
+#
+# Setup (seatlock repo): make k8s-up, make k8s-secrets, make k8s-tls, make k8s-push-minio, make argocd-up.
+# Browser: https://seatlock.local (TLS by a mkcert certificate; /etc/hosts points the hosts below at `minikube ip`).
+
+global:
+  image:
+    # The local Nexus Docker registry. CI pushes to it as localhost:8092; the minikube node reaches the same Nexus
+    # container as nexus:8092 (it joins the minikube Docker network with the alias "nexus"; plain HTTP, allowed by
+    # minikube's --insecure-registry=nexus:8092 for this one name only).
+    registry: nexus:8092
+    # Set by the Jenkins pipeline on every green main build (seatlock-lib gitopsBump): the commit sha.
+    tag: "72a02cd"
+  # Read-only Nexus user seatlock-pull (created by seatlock/scripts/k8s-secrets.sh, never in git)
+  imagePullSecrets:
+    - seatlock-registry
+
+publicUrl: https://seatlock.local
+
+s3:
+  # The browser uploads and loads posters through the ingress, over TLS; catalog presigns for this host
+  publicEndpoint: https://s3.seatlock.local
+
+ingress:
+  className: nginx
+  # mkcert certificate for seatlock.local, s3., argocd., mail. (seatlock/scripts/k8s-tls.sh)
+  tlsSecretName: seatlock-tls
+  mail:
+    host: mail.seatlock.local
+
+# minikube's CNI (kindnet) does not enforce NetworkPolicy: rendering them here would only pretend
+networkPolicy:
+  enabled: false
