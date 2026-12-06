@@ -1,0 +1,85 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Image and chart version bumps for seatlock-gitops. Pull requests only: never automerged; a person runs the renovate/* branch's Jenkins build by hand and merges when it is green.",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    "docker:pinDigests"
+  ],
+  "timezone": "Asia/Kolkata",
+  "schedule": [
+    "before 9am on monday"
+  ],
+  "automerge": false,
+  "labels": [
+    "dependencies"
+  ],
+  "prConcurrentLimit": 5,
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images pinned in the validate script and the Jenkinsfile (tag@digest)",
+      "managerFilePatterns": [
+        "/^scripts/validate\\.sh$/",
+        "/^Jenkinsfile$/"
+      ],
+      "matchStrings": [
+        "(?<depName>(?:ghcr\\.io/)?[a-z0-9./-]+):(?<currentValue>[A-Za-z0-9._-]+)@(?<currentDigest>sha256:[a-f0-9]{64})"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Plain image references in the chart's infra values (image: name:tag)",
+      "managerFilePatterns": [
+        "/^charts/seatlock/values\\.yaml$/"
+      ],
+      "matchStrings": [
+        "image: (?<depName>[a-z0-9./-]+):(?<currentValue>[A-Za-z0-9._-]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\\s"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The ArgoCD Helm chart that seatlock/scripts/argocd-up.sh installs (bootstrap/argocd/versions.env)",
+      "managerFilePatterns": [
+        "/^bootstrap/argocd/versions\\.env$/"
+      ],
+      "matchStrings": [
+        "ARGOCD_CHART_VERSION=(?<currentValue>[0-9.]+)"
+      ],
+      "depNameTemplate": "argo-cd",
+      "datasourceTemplate": "helm",
+      "registryUrlTemplate": "https://argoproj.github.io/argo-helm"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Our own images (built by CI, tag = commit sha) are bumped by the pipeline, never by Renovate",
+      "matchPackageNames": [
+        "/seatlock\\//",
+        "/^minio$/"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "The in-cluster infrastructure moves together",
+      "matchPackageNames": [
+        "postgres",
+        "redis",
+        "apache/kafka",
+        "axllent/mailpit",
+        "curlimages/curl"
+      ],
+      "groupName": "dev infrastructure images"
+    },
+    {
+      "description": "Major versions of infrastructure need a migration (PostgreSQL data, Kafka): a separate PR, never grouped",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": null,
+      "dependencyDashboardApproval": true
+    }
+  ]
+}
