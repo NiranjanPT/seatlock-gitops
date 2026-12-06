@@ -1,0 +1,53 @@
+# ArgoCD itself, installed by `make argocd-up` (seatlock repo, scripts/argocd-up.sh):
+#   helm upgrade --install argocd argo-cd --repo $ARGOCD_CHART_REPO --version $ARGOCD_CHART_VERSION \
+#     -n argocd -f bootstrap/argocd/values.yaml          (both from versions.env next to this file)
+# ArgoCD does not manage itself here (no self-referencing Application): one fewer moving part in P14.
+#
+# Only what a single-user dev cluster needs, with small resource limits: no Dex (local admin user only), no
+# notifications controller, no ApplicationSet controller (plain Applications, app-of-apps).
+
+global:
+  domain: argocd.seatlock.local
+
+configs:
+  params:
+    # TLS ends at the ingress (mkcert certificate); argocd-server speaks plain HTTP behind it
+    server.insecure: true
+  cm:
+    # Admin only: no anonymous access, and no other local users
+    users.anonymous.enabled: false
+    # How often ArgoCD looks at git (GitHub cannot call this laptop: no webhook). The default, said out loud.
+    timeout.reconciliation: 180s
+
+dex:
+  enabled: false
+notifications:
+  enabled: false
+applicationSet:
+  # The chart has no switch for it: zero replicas = no pod, no memory
+  replicas: 0
+
+controller:
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 512Mi}
+repoServer:
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: "1", memory: 256Mi}
+server:
+  resources:
+    requests: {cpu: 50m, memory: 96Mi}
+    limits: {cpu: 500m, memory: 192Mi}
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    hostname: argocd.seatlock.local
+    # The mkcert certificate, created in the argocd namespace by scripts/k8s-tls.sh
+    extraTls:
+      - hosts: [argocd.seatlock.local]
+        secretName: seatlock-tls
+redis:
+  resources:
+    requests: {cpu: 20m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 64Mi}

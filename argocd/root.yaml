@@ -1,0 +1,20 @@
+# App of apps: the one Application applied by hand (scripts/argocd-up.sh). It syncs every Application in
+# argocd/apps/ from git, so adding an environment or a platform component (P15: monitoring) is a commit, not a kubectl.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: seatlock-root
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+    targetRevision: main
+    path: argocd/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

@@ -1,0 +1,39 @@
+# SeatLock on minikube: the chart with values-dev.yaml into namespace seatlock-dev. Every green main build commits a
+# new image tag to values-dev.yaml (Jenkins, seatlock-lib gitopsBump); ArgoCD rolls it out. Rollback = git revert.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: seatlock-dev
+  namespace: argocd
+  # Deleting this Application also deletes what it deployed (not the namespace's Secrets: ArgoCD never created them)
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    # Public repository: ArgoCD needs no credentials to read it
+    repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+    targetRevision: main
+    path: charts/seatlock
+    helm:
+      releaseName: seatlock
+      valueFiles:
+        - values-dev.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: seatlock-dev
+  syncPolicy:
+    automated:
+      # Objects removed from git are removed from the cluster
+      prune: true
+      # Changes made by hand in the cluster (kubectl edit/scale) are reverted to what git says
+      selfHeal: true
+    syncOptions:
+      # scripts/k8s-secrets.sh creates the namespace first (the Secrets live there); this covers a fresh cluster too
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
