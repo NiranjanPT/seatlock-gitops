@@ -10,24 +10,20 @@ global:
     # minikube's --insecure-registry=nexus:8092 for this one name only).
     registry: nexus:8092
     # Set by the Jenkins pipeline on every green main build (seatlock-lib gitopsBump): the commit sha.
-    tag: "72a02cd"
+    tag: "ddfecc8"
   # Read-only Nexus user seatlock-pull (created by seatlock/scripts/k8s-secrets.sh, never in git)
   imagePullSecrets:
     - seatlock-registry
-
 publicUrl: https://seatlock.local
-
 s3:
   # The browser uploads and loads posters through the ingress, over TLS; catalog presigns for this host
   publicEndpoint: https://s3.seatlock.local
-
 ingress:
   className: nginx
   # mkcert certificate for seatlock.local, s3., argocd., mail. (seatlock/scripts/k8s-tls.sh)
   tlsSecretName: seatlock-tls
   mail:
     host: mail.seatlock.local
-
 # minikube's CNI (kindnet) does not enforce NetworkPolicy: rendering them here would only pretend
 networkPolicy:
   enabled: false
