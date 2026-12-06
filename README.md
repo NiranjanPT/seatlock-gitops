@@ -55,3 +55,23 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
 ```bash
 scripts/validate.sh          # uses helm/kubeconform from PATH, else their pinned images
 ```
+
+## ArgoCD admin password
+First login: `argocd admin initial-password -n argocd` prints the generated password, valid only until it is changed.
+Then `argocd login argocd.seatlock.local --grpc-web --username admin`, `argocd account update-password`, and
+`kubectl -n argocd delete secret argocd-initial-admin-secret`.
+
+**Reset (forgotten password, or the initial secret does not work, e.g. already deleted):** ArgoCD keeps the admin
+password as a bcrypt hash in the Secret `argocd-secret`; replace it there.
+```bash
+read -rs -p 'New ArgoCD admin password: ' PW; echo
+# bcrypt hash (cost 10). The CLI takes the password as an argument: on this single-user laptop it is visible in `ps`
+# for a moment only; on a shared machine use `htpasswd -niBC 10 ''` (apache2-utils), which reads it from stdin.
+HASH=$(argocd account bcrypt --password "$PW"); unset PW
+kubectl -n argocd patch secret argocd-secret --type merge \
+  -p "{\"stringData\":{\"admin.password\":\"$HASH\",\"admin.passwordMtime\":\"$(date -u +%FT%TZ)\"}}"
+unset HASH
+```
+A new `admin.passwordMtime` invalidates every session issued before it. `make argocd-up` (helm upgrade) keeps the
+reset password: the chart renders `argocd-secret` without data keys, and Helm's three-way merge leaves keys that only
+exist in the cluster alone.

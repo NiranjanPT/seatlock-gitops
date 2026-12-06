@@ -18,6 +18,32 @@ configs:
     users.anonymous.enabled: false
     # How often ArgoCD looks at git (GitHub cannot call this laptop: no webhook). The default, said out loud.
     timeout.reconciliation: 180s
+    # HPA health (P14, finding F15). ArgoCD's built-in check calls an HPA Degraded whenever ScalingActive is False,
+    # and that is ALSO the state of every brand-new HPA and of each rollout's first minute or two: metrics-server has
+    # no CPU samples for the new pod yet. The first sync on a fresh cluster then failed and retried, and every
+    # booking rollout showed Degraded for ~2 min. Here "no metrics yet" is Progressing (not healthy, not broken);
+    # any other reason a scaling condition is False stays Degraded, so a real problem still shows.
+    # Test locally: argocd admin settings resource-overrides health <hpa.yaml> --argocd-cm-path <argocd-cm.yaml>
+    resource.customizations.health.autoscaling_HorizontalPodAutoscaler: |
+      local hs = { status = "Healthy", message = "The HPA is computing its replica count" }
+      if obj.status == nil or obj.status.conditions == nil then
+        hs.status = "Progressing"
+        hs.message = "Waiting for the HPA's first status"
+        return hs
+      end
+      for _, c in ipairs(obj.status.conditions) do
+        if c.status == "False" and (c.type == "AbleToScale" or c.type == "ScalingActive") then
+          if c.type == "ScalingActive" and (c.reason == "FailedGetResourceMetric" or c.reason == "FailedComputeMetricsReplicas") then
+            hs.status = "Progressing"
+            hs.message = "No metrics for the target pods yet (new pods; metrics-server needs a sample): " .. (c.message or "")
+          else
+            hs.status = "Degraded"
+            hs.message = c.message or c.reason
+            return hs
+          end
+        end
+      end
+      return hs
 
 dex:
   enabled: false
