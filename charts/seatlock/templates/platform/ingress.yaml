@@ -7,6 +7,8 @@ One Ingress per need, because an ingress controller's annotations (body size, ti
   mail  <mail host> -> mailpit's web inbox (dev only)
 The Host header reaches the backends unchanged: the gateway sees the browser's origin, and MinIO verifies the SigV4
 signature catalog made for the public S3 host.
+With ingress.traefik.enabled (k3s, P16) the Traefik annotations are added here: the https entry point, TLS from the
+certificate resolver (Let's Encrypt, no Secret to manage) and the Middlewares of traefik.yaml.
 */}}
 {{- if .Values.ingress.enabled }}
 {{- $host := include "seatlock.publicHostname" . }}
@@ -21,7 +23,22 @@ signature catalog made for the public S3 host.
 {{- if and .Values.infra.enabled .Values.infra.mailpit.enabled .Values.ingress.mail.host }}
 {{- $routes = append $routes (dict "name" "mail" "host" .Values.ingress.mail.host "path" "/" "service" "mailpit" "port" 8025 "annotations" .Values.ingress.mail.annotations) }}
 {{- end }}
+{{- $traefik := .Values.ingress.traefik }}
 {{- range $r := $routes }}
+{{- $annotations := $r.annotations | default dict }}
+{{- if $traefik.enabled }}
+{{- $middlewares := list (printf "%s-seatlock-security-headers@kubernetescrd" $.Release.Namespace) }}
+{{- if ne $r.name "ws" }}
+{{- $middlewares = append $middlewares (printf "%s-seatlock-body-limit@kubernetescrd" $.Release.Namespace) }}
+{{- end }}
+{{- $annotations = mergeOverwrite (dict
+      "traefik.ingress.kubernetes.io/router.entrypoints" $traefik.entryPoint
+      "traefik.ingress.kubernetes.io/router.tls" "true"
+      "traefik.ingress.kubernetes.io/router.middlewares" (join "," $middlewares)) $annotations }}
+{{- with $traefik.certResolver }}
+{{- $_ := set $annotations "traefik.ingress.kubernetes.io/router.tls.certresolver" . }}
+{{- end }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -29,7 +46,7 @@ metadata:
   name: seatlock-{{ $r.name }}
   labels:
     {{- include "seatlock.labels" (dict "ctx" $ "component" (printf "ingress-%s" $r.name)) | nindent 4 }}
-  {{- with $r.annotations }}
+  {{- with $annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
@@ -39,6 +56,10 @@ spec:
   tls:
     - hosts: [{{ $r.host | quote }}]
       secretName: {{ $tls }}
+  {{- else if and $traefik.enabled $traefik.certResolver }}
+  # The certificate comes from Traefik's resolver (Let's Encrypt), not from a Secret
+  tls:
+    - hosts: [{{ $r.host | quote }}]
   {{- end }}
   rules:
     - host: {{ $r.host | quote }}

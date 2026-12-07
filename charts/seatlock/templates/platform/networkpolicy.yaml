@@ -43,7 +43,11 @@ networkPolicy.enabled=false and values-aws.yaml turns it on).
       (dict "from" "redis-exporter" "to" "redis" "port" 6379)
       (dict "from" "kafka-exporter" "to" "kafka" "port" 9092) }}
 {{- /* Entry points from the ingress controller's namespace */}}
-{{- $fromIngress := list (dict "to" "web" "port" 8080) (dict "to" "gateway" "port" 8080) (dict "to" "minio" "port" 9000) (dict "to" "mailpit" "port" 8025) }}
+{{- $fromIngress := list (dict "to" "web" "port" 8080) (dict "to" "gateway" "port" 8080) (dict "to" "minio" "port" 9000) }}
+{{- /* Mailpit's web inbox only where an Ingress publishes it (dev); on AWS it is reachable by port-forward only */}}
+{{- if .Values.ingress.mail.host }}
+{{- $fromIngress = append $fromIngress (dict "to" "mailpit" "port" 8025) }}
+{{- end }}
 {{- $egress := dict }}
 {{- $ingress := dict }}
 {{- range $f := $flows }}

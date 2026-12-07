@@ -1,0 +1,32 @@
+{{- /*
+Traefik (k3s, P16): what ingress-nginx did with annotations, Traefik does with Middlewares, attached to the Ingresses
+by ingress.yaml (router.middlewares). Rendered only with ingress.traefik.enabled.
+  seatlock-security-headers  HSTS on every https response (web, /api, /ws). max-age short on purpose (1 day): the
+                             host is an sslip.io name of an Elastic IP that changes when prod is recreated; no
+                             includeSubDomains, no preload (sslip.io is not ours to preload).
+  seatlock-body-limit        requests larger than the gateway's MAX_REQUEST_SIZE are refused at the edge (413),
+                             like nginx's proxy-body-size 1m. Not on /ws: buffering does not belong on a WebSocket.
+*/}}
+{{- if and .Values.ingress.enabled .Values.ingress.traefik.enabled }}
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: seatlock-security-headers
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" . "component" "ingress") | nindent 4 }}
+spec:
+  headers:
+    stsSeconds: {{ .Values.ingress.traefik.hstsMaxAgeSeconds | int64 }}
+    stsIncludeSubdomains: false
+    stsPreload: false
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: seatlock-body-limit
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" . "component" "ingress") | nindent 4 }}
+spec:
+  buffering:
+    maxRequestBodyBytes: {{ .Values.ingress.traefik.maxRequestBodyBytes | int64 }}
+{{- end }}

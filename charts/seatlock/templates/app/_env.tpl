@@ -65,7 +65,13 @@ REDIS_PORT: {{ .Values.endpoints.redisPort | quote }}
 S3_ENDPOINT: {{ .Values.s3.endpoint | quote }}
 # ... but presigned URLs are for the BROWSER, signed for the host it uses (SigV4 signs the Host header). Presigning
 # makes no network call, so the public host need not be reachable from the pod.
+{{- if .Values.s3.endpoint }}
 S3_PUBLIC_ENDPOINT: {{ include "seatlock.s3PublicEndpoint" . | quote }}
+{{- else }}
+# Real S3 (no endpoint override): no override for presigning either. The SDK then signs for the bucket's own virtual
+# host; handing it that host would put the bucket name in front of it a second time (P16 F9, StorageConfigTest).
+S3_PUBLIC_ENDPOINT: ""
+{{- end }}
 S3_BUCKET: {{ .Values.s3.bucket | quote }}
 S3_REGION: {{ .Values.s3.region | quote }}
 S3_PATH_STYLE: {{ .Values.s3.pathStyle | quote }}

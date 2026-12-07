@@ -227,6 +227,19 @@ ingress:
     # Mailpit's web UI (dev only). Host empty = no Ingress.
     host: ""
     annotations: {}
+  # k3s' Traefik (P16, values-aws.yaml): the annotations and Middlewares (templates/platform/traefik.yaml) that do what
+  # the ingress-nginx annotations above do. Off by default.
+  traefik:
+    enabled: false
+    # The entry point the routers listen on (Traefik's https port; http only redirects there)
+    entryPoint: websecure
+    # Traefik certificate resolver (Let's Encrypt, configured in seatlock-gitops bootstrap/k3s/traefik-config.yaml);
+    # empty = TLS from tlsSecretName or none
+    certResolver: ""
+    # HSTS max-age: short on purpose, see templates/platform/traefik.yaml
+    hstsMaxAgeSeconds: 86400
+    # = the gateway's MAX_REQUEST_SIZE (1 MB)
+    maxRequestBodyBytes: 1048576
 
 # ---------------------------------------------------------------------------------------------------------- policies
 # SeatLock's alert rules and Grafana dashboards (P15), for kube-prometheus-stack (seatlock-gitops argocd/apps/
