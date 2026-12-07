@@ -244,7 +244,7 @@ networkPolicy:
   ingressControllerNamespace: ingress-nginx
   # Namespace of the cluster DNS (kube-dns / CoreDNS)
   dnsNamespace: kube-system
-  # Prometheus (P15), allowed to scrape every pod's port when set
+  # Prometheus (P15), allowed to scrape every app's port and the exporters' metrics port when set
   monitoringNamespace: ""
   # A namespace whose pods may call the apps directly (load tests, P18), when set
   loadTestNamespace: ""
@@ -305,3 +305,31 @@ infra:
     resources:
       requests: {cpu: 20m, memory: 64Mi}
       limits: {cpu: 200m, memory: 64Mi}
+
+  # Prometheus exporters for PostgreSQL, Redis and Kafka (templates/infra/exporters.yaml). Off by default: the
+  # postgres-exporter needs the Secret seatlock-db-monitor (seatlock/scripts/monitoring-secrets.sh), and the exporters
+  # are only useful with a Prometheus (kube-prometheus-stack, serviceMonitor.enabled).
+  exporters:
+    enabled: false
+    postgres:
+      image: quay.io/prometheuscommunity/postgres-exporter:v0.21.1@sha256:a88794758ad461c75f3825b51cde4bde730bdff04b3b24d00efe14217e41f615
+      # DATA_SOURCE_USER / DATA_SOURCE_PASS of the read-only role seatlock_monitor
+      secretName: seatlock-db-monitor
+      resources:
+        requests: {cpu: 10m, memory: 24Mi}
+        limits: {cpu: 200m, memory: 64Mi}
+    redis:
+      image: oliver006/redis_exporter:v1.99.0@sha256:2c0cdc2452096b5af460d870e72fa6ee2ebb971780f443a616885685d2c0ebad
+      resources:
+        requests: {cpu: 10m, memory: 24Mi}
+        limits: {cpu: 200m, memory: 64Mi}
+    kafka:
+      image: danielqsj/kafka-exporter:v1.12.0@sha256:c3e9a1ee6bdaea3f912e59d6faf2acde71264fa6182823bdd4626dd67fbc3451
+      # The protocol version the exporter's client speaks (Kafka 4 dropped the oldest protocol versions)
+      protocolVersion: 3.9.0
+      # Only SeatLock's topics (+ their DLTs) and consumer group: no series for Kafka's internal topics
+      topicFilter: '^booking\..*'
+      groupFilter: '^notification-service$'
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {cpu: 200m, memory: 96Mi}

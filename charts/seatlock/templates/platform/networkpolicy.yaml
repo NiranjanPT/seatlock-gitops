@@ -15,6 +15,9 @@ networkPolicy.enabled=false and values-aws.yaml turns it on).
 {{- if (get $.Values.infra $name).enabled }}{{ $_ := set $present $name true }}{{ end }}
 {{- end }}
 {{- if .Values.infra.minio.enabled }}{{ $_ := set $present "minio-bucket-init" true }}{{ end }}
+{{- if .Values.infra.exporters.enabled }}
+{{- range $name := list "postgres-exporter" "redis-exporter" "kafka-exporter" }}{{ $_ := set $present $name true }}{{ end }}
+{{- end }}
 {{- end }}
 {{- /* client -> server:port. Only flows whose two ends are both deployed are rendered. */}}
 {{- $flows := list
@@ -35,7 +38,10 @@ networkPolicy.enabled=false and values-aws.yaml turns it on).
       (dict "from" "notification-service" "to" "redis" "port" 6379)
       (dict "from" "notification-service" "to" "mailpit" "port" 1025)
       (dict "from" "kafka" "to" "kafka" "port" 9092)
-      (dict "from" "minio-bucket-init" "to" "minio" "port" 9000) }}
+      (dict "from" "minio-bucket-init" "to" "minio" "port" 9000)
+      (dict "from" "postgres-exporter" "to" "postgres" "port" 5432)
+      (dict "from" "redis-exporter" "to" "redis" "port" 6379)
+      (dict "from" "kafka-exporter" "to" "kafka" "port" 9092) }}
 {{- /* Entry points from the ingress controller's namespace */}}
 {{- $fromIngress := list (dict "to" "web" "port" 8080) (dict "to" "gateway" "port" 8080) (dict "to" "minio" "port" 9000) (dict "to" "mailpit" "port" 8025) }}
 {{- $egress := dict }}
@@ -49,6 +55,14 @@ networkPolicy.enabled=false and values-aws.yaml turns it on).
 {{- range $e := $fromIngress }}
 {{- if hasKey $present $e.to }}
 {{- $_ := set $ingress $e.to (append (get $ingress $e.to | default list) (dict "namespace" $np.ingressControllerNamespace "port" $e.port "kind" "namespace")) }}
+{{- end }}
+{{- end }}
+{{- /* Prometheus scrapes the exporters' metrics ports */}}
+{{- if $np.monitoringNamespace }}
+{{- range $e := list (dict "to" "postgres-exporter" "port" 9187) (dict "to" "redis-exporter" "port" 9121) (dict "to" "kafka-exporter" "port" 9308) }}
+{{- if hasKey $present $e.to }}
+{{- $_ := set $ingress $e.to (append (get $ingress $e.to | default list) (dict "namespace" $np.monitoringNamespace "port" $e.port "kind" "namespace")) }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- range $name, $app := $.Values.apps }}

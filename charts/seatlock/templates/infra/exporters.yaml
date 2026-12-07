@@ -1,0 +1,120 @@
+{{- /*
+Prometheus exporters for the dev infrastructure (P15): PostgreSQL, Redis and Kafka do not speak Prometheus
+themselves, so a small exporter next to each one translates their own statistics into metrics.
+
+  postgres-exporter  connections, transactions, database sizes, locks: as the read-only role seatlock_monitor
+                     (pg_monitor only, infra/postgres/init.sql), never the app's owner user. Its password is in the
+                     Secret seatlock-db-monitor (seatlock/scripts/monitoring-secrets.sh), never in git.
+  redis-exporter     up, memory against maxmemory, ops/s, clients, keys. Its own Deployment (not a sidecar of Redis),
+                     so it keeps reporting redis_up=0 while Redis is down: the RedisDown alert.
+  kafka-exporter     topic offsets and consumer-group lag as the BROKER sees it, so lag stays visible even while the
+                     consumer (notification-service) is down, when its own client metrics are gone.
+
+Each runs non-root, read-only, without capabilities or a ServiceAccount token, like the apps.
+*/}}
+{{- if and .Values.infra.enabled .Values.infra.exporters.enabled }}
+{{- $x := .Values.infra.exporters }}
+{{- $exporters := list
+      (dict "name" "postgres-exporter" "spec" $x.postgres "port" 9187
+            "args" (list "--log.format=json")
+            "env" (list
+              (dict "name" "DATA_SOURCE_URI" "value" "postgres:5432/postgres?sslmode=disable")
+              (dict "name" "DATA_SOURCE_USER" "valueFrom" (dict "secretKeyRef" (dict "name" $x.postgres.secretName "key" "DATA_SOURCE_USER")))
+              (dict "name" "DATA_SOURCE_PASS" "valueFrom" (dict "secretKeyRef" (dict "name" $x.postgres.secretName "key" "DATA_SOURCE_PASS")))))
+      (dict "name" "redis-exporter" "spec" $x.redis "port" 9121
+            "args" (list)
+            "env" (list (dict "name" "REDIS_ADDR" "value" "redis://redis:6379")))
+      (dict "name" "kafka-exporter" "spec" $x.kafka "port" 9308
+            "args" (list "--kafka.server=kafka:9092" (printf "--kafka.version=%s" $x.kafka.protocolVersion)
+                         (printf "--topic.filter=%s" $x.kafka.topicFilter) (printf "--group.filter=%s" $x.kafka.groupFilter))
+            "env" (list)) }}
+{{- range $e := $exporters }}
+{{- $c := dict "ctx" $ "component" $e.name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $e.name }}
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+spec:
+  selector:
+    {{- include "seatlock.selectorLabels" $c | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ $e.port }}
+      targetPort: metrics
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $e.name }}
+  labels:
+    {{- include "seatlock.labels" $c | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "seatlock.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "seatlock.selectorLabels" $c | nindent 8 }}
+        app.kubernetes.io/part-of: seatlock
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # nobody: the exporters are single static binaries that need no particular user
+      {{- include "seatlock.podSecurityContext" (dict "uid" 65534 "gid" 65534 "fsGroup" false) | nindent 6 }}
+      containers:
+        - name: exporter
+          image: {{ $e.spec.image }}
+          {{- with $e.args }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $e.env }}
+          env:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ $e.port }}
+          readinessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: metrics
+            periodSeconds: 20
+          resources:
+            {{- toYaml $e.spec.resources | nindent 12 }}
+          {{- include "seatlock.containerSecurityContext" (dict "readOnlyRoot" true) | nindent 10 }}
+{{- end }}
+{{- if .Values.serviceMonitor.enabled }}
+---
+# Scraped by kube-prometheus-stack's Prometheus (label release: monitoring), like the apps' ServiceMonitor
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: seatlock-exporters
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "seatlock-exporters") | nindent 4 }}
+    {{- with .Values.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [postgres-exporter, redis-exporter, kafka-exporter]
+      - key: app.kubernetes.io/instance
+        operator: In
+        values: [{{ .Release.Name | quote }}]
+  endpoints:
+    - port: metrics
+      interval: {{ .Values.serviceMonitor.interval }}
+{{- end }}
+{{- end }}
