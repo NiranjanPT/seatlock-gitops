@@ -1,0 +1,20 @@
+# App of apps for AWS (P16): the one Application applied by hand, by Ansible (seatlock/infra/ansible, role
+# gitops_root). It syncs every Application in argocd/aws/apps/ from git. minikube keeps its own root (argocd/root.yaml).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: seatlock-root-aws
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+    targetRevision: main
+    path: argocd/aws/apps
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true

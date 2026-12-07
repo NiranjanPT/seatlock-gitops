@@ -20,7 +20,7 @@ set -eu
 cd "$(dirname "$0")/.."
 CHART=charts/seatlock
 OUT=build/validate
-# The cluster's Kubernetes version (minikube v1.37.0; k3s gets the same minor in P16)
+# The clusters' Kubernetes version: minikube v1.37.0, k3s v1.37.3+k3s1 on AWS (P16): same minor
 K8S_VERSION=1.37.0
 HELM_IMAGE=alpine/helm:4.3.2@sha256:a3b9d617c0c30a6c488cebb429c4ba83995a26dc2184599af5fd408a361b2e67
 KUBECONFORM_IMAGE=ghcr.io/yannh/kubeconform:v0.8.0-alpine@sha256:6b90a5f23d846140ce0194fe050b1995e546eba938f3a6bf10c039dd5e24588f
@@ -50,17 +50,19 @@ run_amtool() {
     else docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/w:ro" -w /w --entrypoint /bin/amtool "$ALERTMANAGER_IMAGE" "$@"; fi
 }
 
-# name|helm arguments. values.yaml alone has no image tag (CI sets it per environment), so it gets a dummy one.
-CASES='default|--set global.image.tag=0000000
-dev|-f charts/seatlock/values-dev.yaml
-aws|-f charts/seatlock/values-aws.yaml
-dev-networkpolicy|-f charts/seatlock/values-dev.yaml --set networkPolicy.enabled=true --set networkPolicy.monitoringNamespace=monitoring --set networkPolicy.loadTestNamespace=seatlock-loadtest --set infra.exporters.enabled=true
-dev-monitoring|-f charts/seatlock/values-dev.yaml --set serviceMonitor.enabled=true --set infra.exporters.enabled=true --set monitoring.rules.enabled=true --set monitoring.dashboards.enabled=true'
+# name|namespace|helm arguments. values.yaml alone has no image tag (CI sets it per environment): a dummy one.
+# Each case renders into the namespace its ArgoCD Application deploys to (Traefik middleware names contain it).
+CASES='default|seatlock-dev|--set global.image.tag=0000000
+dev|seatlock-dev|-f charts/seatlock/values-dev.yaml
+aws|seatlock-prod|-f charts/seatlock/values-aws.yaml
+aws-monitoring|seatlock-prod|-f charts/seatlock/values-aws.yaml --set serviceMonitor.enabled=true --set monitoring.rules.enabled=true --set networkPolicy.monitoringNamespace=monitoring
+dev-networkpolicy|seatlock-dev|-f charts/seatlock/values-dev.yaml --set networkPolicy.enabled=true --set networkPolicy.monitoringNamespace=monitoring --set networkPolicy.loadTestNamespace=seatlock-loadtest --set infra.exporters.enabled=true
+dev-monitoring|seatlock-dev|-f charts/seatlock/values-dev.yaml --set serviceMonitor.enabled=true --set infra.exporters.enabled=true --set monitoring.rules.enabled=true --set monitoring.dashboards.enabled=true'
 
 # A scalar of an ArgoCD Application file (first occurrence): app_field <file> <key>
 app_field() { sed -n "s/^[[:space:]]*\(-[[:space:]]*\)\{0,1\}$2:[[:space:]]*//p" "$1" | head -1; }
-# The values file an Application takes from this repository ($values/<path>)
-app_values() { sed -n 's/^[[:space:]]*-[[:space:]]*\$values\///p' "$1" | head -1; }
+# The values files an Application takes from this repository ($values/<path>), as helm -f arguments, in order
+app_values() { sed -n 's/^[[:space:]]*-[[:space:]]*\$values\//-f /p' "$1" | tr '\n' ' '; }
 
 # fetch_chart <repo> <chart> <version>: the pinned chart into $OUT/charts, up to 3 attempts. GitHub's release-asset
 # downloads (where these charts live) time out now and then; that turned CI red 5 times on 7 Dec (P15 F24). Only
@@ -84,25 +86,27 @@ fetch_chart() {
 
 render() {
     rm -rf "$OUT" && mkdir -p "$OUT/rules" "$OUT/alertmanager" "$OUT/charts"
-    echo "$CASES" | while IFS='|' read -r name args; do
+    echo "$CASES" | while IFS='|' read -r name namespace args; do
         echo "== $name: helm lint --strict + helm template"
         # shellcheck disable=SC2086 # $args is a list of arguments on purpose
         run_helm lint --strict "$CHART" $args --kube-version "$K8S_VERSION" >"$OUT/$name.lint.txt" 2>&1 \
             || { cat "$OUT/$name.lint.txt"; exit 1; }
         # shellcheck disable=SC2086
-        run_helm template seatlock "$CHART" -n seatlock-dev $args --kube-version "$K8S_VERSION" >"$OUT/$name.yaml"
+        run_helm template seatlock "$CHART" -n "$namespace" $args --kube-version "$K8S_VERSION" >"$OUT/$name.yaml"
         echo "   $(grep -c '^kind:' "$OUT/$name.yaml") objects"
     done
 
     # The platform charts as ArgoCD renders them: the pinned chart version, our values file, CRDs included
-    for app in monitoring loki alloy; do
-        f="argocd/apps/$app.yaml"
+    # (AWS: the optional slim stack, argocd/aws/optional/monitoring.yaml, the same chart with one more values file)
+    for f in argocd/apps/monitoring.yaml argocd/apps/loki.yaml argocd/apps/alloy.yaml argocd/aws/optional/monitoring.yaml; do
+        app=$(basename "$f" .yaml); case "$f" in argocd/aws/*) app="$app-aws" ;; esac
         repo=$(app_field "$f" repoURL); chart=$(app_field "$f" chart); version=$(app_field "$f" targetRevision)
         release=$(app_field "$f" releaseName); values=$(app_values "$f")
         echo "== platform $app: $chart $version ($repo), values $values"
-        fetch_chart "$repo" "$chart" "$version"
+        [ -f "$OUT/charts/$chart-$version.tgz" ] || fetch_chart "$repo" "$chart" "$version"
+        # shellcheck disable=SC2086 # $values is a list of -f arguments on purpose
         run_helm template "$release" "$OUT/charts/$chart-$version.tgz" -n monitoring \
-            -f "$values" --include-crds --kube-version "$K8S_VERSION" >"$OUT/platform-$app.yaml"
+            $values --include-crds --kube-version "$K8S_VERSION" >"$OUT/platform-$app.yaml"
         echo "   $(grep -c '^kind:' "$OUT/platform-$app.yaml") objects"
     done
 
@@ -136,7 +140,7 @@ check() {
     run_kubeconform -strict -summary -output text -kubernetes-version "$K8S_VERSION" \
         -schema-location "$K8S_SCHEMAS" -schema-location "$CRD_SCHEMAS" \
         -skip CustomResourceDefinition \
-        "$OUT"/*.yaml argocd
+        "$OUT"/*.yaml argocd bootstrap/k3s
 }
 
 rules() {

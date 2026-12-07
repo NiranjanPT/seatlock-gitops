@@ -1,0 +1,43 @@
+# OPTIONAL on AWS (P16 decision: off). Applied only by Ansible with -e aws_monitoring=true (role gitops_root), so it is
+# not in argocd/aws/apps/ (the root app would always deploy it). The same kube-prometheus-stack as on minikube, with
+# monitoring/kube-prometheus-stack-aws.yaml on top: shorter retention, smaller limits, no Ingress (port-forward).
+# Before: the monitoring Secrets (seatlock/scripts/monitoring-secrets.sh against ~/.kube/seatlock-aws). After: in
+# values-aws.yaml serviceMonitor.enabled, monitoring.rules.enabled and networkPolicy.monitoringNamespace.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-aws
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      # Keep in step with argocd/apps/monitoring.yaml
+      targetRevision: 94.5.0
+      helm:
+        releaseName: monitoring
+        valueFiles:
+          - $values/monitoring/kube-prometheus-stack.yaml
+          - $values/monitoring/kube-prometheus-stack-aws.yaml
+    - repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

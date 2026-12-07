@@ -1,0 +1,24 @@
+# kube-prometheus-stack on AWS (optional, argocd/aws/optional/monitoring.yaml), over kube-prometheus-stack.yaml:
+# slimmer, for the 8 GiB k3s node that also runs the whole app. No Loki/Alloy on AWS (their memory went to the app).
+prometheus:
+  prometheusSpec:
+    retention: 1d
+    retentionSize: 700MB
+    resources:
+      requests: {cpu: 50m, memory: 256Mi}
+      limits: {cpu: "1", memory: 512Mi}
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          resources:
+            requests:
+              storage: 1Gi
+grafana:
+  # No Ingress on AWS: kubectl port-forward (the k3s API is open to the operator's IP only)
+  ingress:
+    enabled: false
+  resources:
+    requests: {cpu: 20m, memory: 160Mi}
+    limits: {cpu: 500m, memory: 320Mi}
+  # The Loki datasource of minikube does not exist here
+  additionalDataSources: []

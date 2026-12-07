@@ -1,0 +1,9 @@
+# ArgoCD on AWS (k3s, P16), layered over values.yaml (Ansible role argocd merges both into a k3s HelmChart).
+# Same pinned chart (versions.env) and the same small limits; no Ingress: the UI is reached with
+#   KUBECONFIG=~/.kube/seatlock-aws kubectl -n argocd port-forward svc/argocd-server 8080:80
+# over the k3s API, which only the operator's IP can reach.
+global:
+  domain: localhost:8080
+server:
+  ingress:
+    enabled: false

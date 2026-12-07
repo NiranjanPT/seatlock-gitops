@@ -1,23 +1,27 @@
-# AWS: k3s on EC2 (P16). A SKELETON until P16: it renders and validates (scripts/validate.sh), but nothing deploys
-# it yet. Every TODO(P16) is decided and wired in P16; P17 moves the secrets to AWS Secrets Manager (External Secrets).
+# SeatLock prod on AWS (P16): k3s on one EC2 instance (seatlock/infra/terraform + infra/ansible), deployed by ArgoCD
+# (argocd/aws/apps/seatlock-prod.yaml, namespace seatlock-prod). Layered over values.yaml.
+# The Secrets (seatlock-jwt, -db, -admin) are created by Ansible (role seatlock_secrets) until P17 moves them to
+# SSM Parameter Store + External Secrets.
 
 global:
   image:
-    # TODO(P16): ECR; the pipeline pushes the same tags there. Pull access through the instance profile's ECR
-    # read-only role (k3s registries.yaml / a credential helper), so no pull secret.
+    # ECR: the pipeline pushes every main build there (seatlock-lib dockerPush(registry: 'ecr')). The kubelet pulls
+    # with the instance profile through its ECR credential provider: no pull secret.
     registry: 969788248493.dkr.ecr.ap-southeast-2.amazonaws.com
-    # Set only after the manual prod approval in the pipeline (P16)
+    # Set only by the manual prod approval in the pipeline (seatlock-lib prodApproval -> gitopsBump prod)
     tag: "72a02cd"
   imagePullSecrets: []
 
-# TODO(P16): http://<elastic-ip>.nip.io; 203.0.113.10 is a documentation address (RFC 5737). Plain http means the
-# refresh cookie is sent without "Secure" (derived from the scheme).
-publicUrl: http://203.0.113.10.nip.io
+# The Elastic IP's sslip.io name (Terraform output public_url; `make aws-status` warns if they differ). Everything
+# browser-facing derives from it: the Ingress host, the CSP (wss://), CORS and WebSocket origins, and the refresh
+# cookie's Secure flag (https). The S3 bucket's CORS origin is the same value, from Terraform.
+publicUrl: https://203-0-113-10.sslip.io
 
 s3:
-  # Real S3: no endpoint override, IAM role credentials (secrets.s3.name empty below)
+  # Real S3: no endpoint override; catalog-service gets credentials from the instance profile (IMDSv2)
   endpoint: ""
-  # TODO(P16): the bucket's virtual-hosted URL, for the browser and the CSP
+  # For the browser and the CSP (img-src, connect-src): the bucket's own virtual host. catalog itself gets NO public
+  # endpoint on real S3 (templates/app/_env.tpl, P16 F9).
   publicEndpoint: https://seatlock-posters-969788248493.s3.ap-southeast-2.amazonaws.com
   bucket: seatlock-posters-969788248493
   region: ap-southeast-2
@@ -25,12 +29,17 @@ s3:
 
 secrets:
   s3:
-    # No static S3 keys on AWS: catalog-service uses the instance profile's role
+    # No static S3 keys on AWS
     name: ""
 
+apps:
+  gateway:
+    env:
+      # No API docs in prod
+      SPRINGDOC_ENABLED: "false"
+
 ingress:
-  # k3s ships Traefik. TODO(P16): Traefik's equivalents of the body-size and WebSocket timeout annotations
-  # (a Buffering middleware, entry point timeouts); ingress-nginx annotations mean nothing to Traefik.
+  # k3s ships Traefik (configured by seatlock-gitops bootstrap/k3s/traefik-config.yaml, applied by Ansible)
   className: traefik
   tlsSecretName: ""
   web:
@@ -41,20 +50,39 @@ ingress:
     annotations: {}
   s3:
     annotations: {}
+  traefik:
+    enabled: true
+    # le-staging while a new host is being set up (no rate limits, untrusted certificate), then le (Let's Encrypt)
+    certResolver: le
 
 infra:
-  # TODO(P16): in-cluster PostgreSQL, Redis, Kafka and Mailpit on the k3s node first (cost), real S3 instead of MinIO
+  # In the cluster on the node (cost: no RDS/ElastiCache/MSK): PostgreSQL, Redis, Kafka, Mailpit (the saga's emails
+  # stay real end to end; its inbox only by port-forward). Real S3 instead of MinIO.
   minio:
     enabled: false
 
-# k3s enforces NetworkPolicy (its built-in network policy controller)
+# k3s enforces NetworkPolicy (its built-in kube-router policy controller): default deny + SeatLock's flows
 networkPolicy:
   enabled: true
   ingressControllerNamespace: kube-system
-  # catalog-service -> S3 over HTTPS. TODO(P16): narrow to the S3 prefix list / a VPC endpoint
   catalogExtraEgress:
+    # The instance profile's credentials (IMDSv2, http on 169.254.169.254): catalog-service is the only pod that may
+    # ask for them (S3 presigning, HEAD, COPY, DELETE)
     - to:
         - ipBlock:
-            cidr: 0.0.0.0/0
+            cidr: 169.254.169.254/32
+      ports:
+        - {protocol: TCP, port: 80}
+    # S3 in ap-southeast-2 only (AWS managed prefix list com.amazonaws.ap-southeast-2.s3, Terraform output
+    # s3_prefix_list_cidrs; reached through the VPC's S3 gateway endpoint). `make aws-status` warns when AWS adds ranges.
+    - to:
+        - ipBlock: {cidr: 16.12.74.0/24}
+        - ipBlock: {cidr: 3.5.164.0/22}
+        - ipBlock: {cidr: 3.5.168.0/23}
+        - ipBlock: {cidr: 52.95.128.0/21}
       ports:
         - {protocol: TCP, port: 443}
+
+# Monitoring on AWS is off (P16: memory on the 8 GiB node). To turn it on: Ansible -e aws_monitoring=true (the slim
+# kube-prometheus-stack, argocd/aws/optional/monitoring.yaml), then here serviceMonitor.enabled, monitoring.rules and
+# networkPolicy.monitoringNamespace: monitoring (+ the monitoring Secrets, scripts/monitoring-secrets.sh).

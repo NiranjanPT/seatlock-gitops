@@ -1,0 +1,51 @@
+# k3s' bundled Traefik (k3s v1.37.3: Traefik v3.7.19, chart 42.4.1) for SeatLock prod on AWS. k3s applies a
+# HelmChartConfig from /var/lib/rancher/k3s/server/manifests/; Ansible copies this file there (role traefik).
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    ports:
+      web:
+        # http -> https, permanently. Let's Encrypt's HTTP-01 challenge path is answered before this redirect.
+        http:
+          redirections:
+            entryPoint:
+              to: websecure
+              scheme: https
+              permanent: true
+    # Let's Encrypt with the HTTP-01 challenge on port 80 (open to the world in the security group for exactly this).
+    # Two resolvers: le-staging to set up a new host without touching the production rate limits (5 certificates per
+    # identical name set per week), le for the trusted certificate. No email: Let's Encrypt no longer sends expiry
+    # mail, and Traefik renews by itself 30 days before expiry.
+    certificatesResolvers:
+      le-staging:
+        acme:
+          caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+          storage: /data/acme-staging.json
+          httpChallenge:
+            entryPoint: web
+      le:
+        acme:
+          caServer: https://acme-v02.api.letsencrypt.org/directory
+          storage: /data/acme.json
+          httpChallenge:
+            entryPoint: web
+    # The ACME account and certificates on a volume (local-path on the node's EBS): a Traefik restart or an instance
+    # stop/start reuses them instead of asking Let's Encrypt again
+    persistence:
+      enabled: true
+      size: 128Mi
+    # The browser's real IP reaches Traefik (no SNAT through another node), so the gateway's per-IP rate limits and
+    # the access logs see the client, not 10.42.x.x. One node: Local loses nothing.
+    service:
+      spec:
+        externalTrafficPolicy: Local
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+      limits: {cpu: "1", memory: 192Mi}
+    logs:
+      access:
+        enabled: true

@@ -1,0 +1,36 @@
+# SeatLock prod on k3s (EC2): the chart with values-aws.yaml into namespace seatlock-prod. Its image tag changes only
+# when a main build is approved for prod in Jenkins (seatlock-lib prodApproval -> gitopsBump prod). Rollback =
+# git revert of that commit. If the instance is stopped, ArgoCD syncs the newest commit when it starts again.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: seatlock-prod
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+    targetRevision: main
+    path: charts/seatlock
+    helm:
+      releaseName: seatlock
+      valueFiles:
+        - values-aws.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: seatlock-prod
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # Ansible creates it first (the Secrets live there); this covers a fresh cluster too
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
