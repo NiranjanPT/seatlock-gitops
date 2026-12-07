@@ -260,10 +260,13 @@ kube-state-metrics:
     limits: {cpu: 200m, memory: 96Mi}
 prometheus-node-exporter:
   # minikube's node is a container: the host disk appears under 7 bind mounts (/var, /data, /etc/hosts, /tmp/hostpath*,
-  # ...), so every filesystem alert came 7 times (P15 F17). Keep /var for it: node-exporter's own default exclusions
-  # (dev, proc, sys, ...) plus the node container's bind mounts. Its / is overlayfs, which node-exporter skips anyway.
-  extraArgs:
-    - --collector.filesystem.mount-points-exclude=^/(dev|proc|run/credentials/.+|sys|var/lib/docker/.+|var/lib/containers/storage/.+|var/lib/kubelet/.+|etc/.+|data|tmp/.+)($|/)
+  # ...), so every filesystem alert came 7 times (P15 F17). Keep /var for it: the chart's own mount exclusions plus
+  # the node container's bind mounts (etc/..., data, tmp/...). Its / is overlayfs, excluded by type anyway.
+  # defaultArgs REPLACES the chart's defaults (the flag may appear only once; extraArgs would add a second copy and
+  # node-exporter refuses to start: F17's first attempt). The fs-types line is the chart's default, unchanged.
+  defaultArgs:
+    - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+|etc/.+|data|tmp/.+)($|/)
+    - --collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$
   resources:
     requests: {cpu: 10m, memory: 24Mi}
     limits: {cpu: 200m, memory: 48Mi}
