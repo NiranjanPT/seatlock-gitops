@@ -241,3 +241,31 @@ tests:
                 6 requests in the last 5 minutes went through WITHOUT a rate-limit check (Redis unreachable), the
                 login brute-force limit included.
               runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#ratelimiterfailopen
+
+  # P15 F18: -1 is kafka-exporter's "no committed offset" sentinel, not lag. 101 behind on p0 must alert even next to
+  # two never-committed partitions (summed raw: 99, no alert); 50 behind must not.
+  - name: KafkaConsumerLag ignores the -1 no-commit sentinel
+    interval: 30s
+    input_series:
+      - series: 'kafka_consumergroup_lag{namespace="seatlock-dev",consumergroup="notification-service",topic="booking.confirmed",partition="0"}'
+        values: '101x14'
+      - series: 'kafka_consumergroup_lag{namespace="seatlock-dev",consumergroup="notification-service",topic="booking.confirmed",partition="1"}'
+        values: '-1x14'
+      - series: 'kafka_consumergroup_lag{namespace="seatlock-dev",consumergroup="notification-service",topic="booking.confirmed",partition="2"}'
+        values: '-1x14'
+      - series: 'kafka_consumergroup_lag{namespace="seatlock-dev",consumergroup="notification-service",topic="booking.failed",partition="0"}'
+        values: '50x14'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: KafkaConsumerLag
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: KafkaConsumerLag
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: seatlock-dev, consumergroup: notification-service, topic: booking.confirmed}
+            exp_annotations:
+              summary: notification-service is 101 messages behind on booking.confirmed
+              description: >-
+                Consumer group notification-service has had more than 100 unread messages on booking.confirmed for
+                5 minutes (broker view, kafka-exporter).
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#kafkaconsumerlag

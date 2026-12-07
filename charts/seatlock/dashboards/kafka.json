@@ -278,7 +278,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(kafka_consumergroup_lag{consumergroup=\"notification-service\"}) or vector(0)",
+          "expr": "sum(clamp_min(kafka_consumergroup_lag{consumergroup=\"notification-service\"}, 0)) or vector(0)",
           "legendFormat": "__auto",
           "range": false,
           "instant": true
@@ -531,7 +531,7 @@
       "id": 10,
       "type": "timeseries",
       "title": "Consumer lag, broker view (kafka-exporter)",
-      "description": "Visible even while the consumer is down. Alert KafkaConsumerLag: above 100 for 5 min",
+      "description": "Visible even while the consumer is down. -1 (a partition never committed on) counts as 0. Alert KafkaConsumerLag: above 100 for 5 min",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -549,7 +549,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum by (topic) (kafka_consumergroup_lag{consumergroup=\"notification-service\"})",
+          "expr": "sum by (topic) (clamp_min(kafka_consumergroup_lag{consumergroup=\"notification-service\"}, 0))",
           "legendFormat": "{{topic}}",
           "range": true,
           "instant": false

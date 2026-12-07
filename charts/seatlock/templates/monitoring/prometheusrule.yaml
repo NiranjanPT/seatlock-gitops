@@ -178,8 +178,10 @@ spec:
             description: {{`'notification-service gave up on events from {{ $labels.topic }} after every retry and wrote them to {{ $labels.topic }}.DLT in the last 10 minutes: those customers got no email. Resolves 10 minutes after the last one.'`}}
             runbook_url: {{ $rb }}#notificationdeadletters
         - alert: KafkaConsumerLag
+          # clamp_min: kafka-exporter reports -1 (a sentinel, not lag) for partitions the group never committed on;
+          # summed raw, two of them would hide 2 messages of real lag on a third partition (P15 F18)
           expr: |
-            sum by (namespace, consumergroup, topic) (kafka_consumergroup_lag{namespace="{{ $ns }}"}) > 100
+            sum by (namespace, consumergroup, topic) (clamp_min(kafka_consumergroup_lag{namespace="{{ $ns }}"}, 0)) > 100
           for: 5m
           labels:
             severity: warning
