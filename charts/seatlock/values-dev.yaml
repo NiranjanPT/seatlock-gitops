@@ -27,3 +27,16 @@ ingress:
 # minikube's CNI (kindnet) does not enforce NetworkPolicy: rendering them here would only pretend
 networkPolicy:
   enabled: false
+# P15: kube-prometheus-stack (argocd/apps/monitoring.yaml) scrapes the apps and the exporters, evaluates SeatLock's
+# alert rules and loads its dashboards. The postgres-exporter needs the Secret seatlock-db-monitor
+# (seatlock/scripts/monitoring-secrets.sh).
+serviceMonitor:
+  enabled: true
+monitoring:
+  rules:
+    enabled: true
+  dashboards:
+    enabled: true
+infra:
+  exporters:
+    enabled: true
