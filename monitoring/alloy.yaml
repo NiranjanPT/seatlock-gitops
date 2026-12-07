@@ -1,0 +1,143 @@
+# Grafana Alloy: collects the pod logs of seatlock-dev (and ingress-nginx) and pushes them to Loki. Chart version
+# pinned in argocd/apps/alloy.yaml (release "alloy", namespace "monitoring"). Promtail, the older agent, is
+# deprecated; Alloy is its successor.
+#
+# How it reads logs: through the Kubernetes API (loki.source.kubernetes, the same stream as `kubectl logs -f`), not
+# from the node's /var/log/pods. The kubelet writes those files root-only, so reading them would need a root
+# container with a hostPath mount. This way Alloy runs non-root, read-only, with no capabilities and no host access,
+# and it can only read logs in the two namespaces below (namespaced Roles, not a ClusterRole). The cost: log bytes go
+# through the API server and the kubelet, negligible at this volume, and a single Deployment, not a DaemonSet (one
+# replica reaches every node's pods through the API). The fallback, only if API tailing loses lines, is a DaemonSet
+# reading /var/log/pods through a read-only hostPath as uid 0 with every capability dropped.
+#
+# Cardinality: Loki indexes labels only. Labels are the few, bounded dimensions we filter streams by: namespace, app
+# (the service), container, pod and level. correlationId (one value per request) and logger are structured
+# metadata: stored with each line, filterable (`| correlationId="..."`), never in the index.
+controller:
+  type: deployment
+  replicas: 1
+  podLabels:
+    app.kubernetes.io/part-of: seatlock-monitoring
+  volumes:
+    extra:
+      # Alloy's WAL and positions (where each stream was read up to). Lost on a restart: Alloy then re-reads a short
+      # window and Loki drops lines it already has (same stream, timestamp and content).
+      - name: alloy-data
+        emptyDir:
+          sizeLimit: 256Mi
+
+alloy:
+  storagePath: /var/lib/alloy/data
+  mounts:
+    extra:
+      - name: alloy-data
+        mountPath: /var/lib/alloy/data
+  # No usage reports to Grafana Labs
+  enableReporting: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 473
+    runAsGroup: 473
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+    seccompProfile:
+      type: RuntimeDefault
+  resources:
+    requests: {cpu: 20m, memory: 96Mi}
+    limits: {cpu: 500m, memory: 192Mi}
+  configMap:
+    content: |-
+      // The pods whose logs we keep. Two namespaces only: SeatLock's, and the ingress controller (access logs).
+      discovery.kubernetes "pods" {
+        role = "pod"
+        namespaces {
+          names = ["seatlock-dev", "ingress-nginx"]
+        }
+      }
+
+      // Bounded labels only (see the values file's header)
+      discovery.relabel "pods" {
+        targets = discovery.kubernetes.pods.targets
+        rule {
+          source_labels = ["__meta_kubernetes_namespace"]
+          target_label  = "namespace"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_label_app_kubernetes_io_name"]
+          target_label  = "app"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_container_name"]
+          target_label  = "container"
+        }
+        rule {
+          source_labels = ["__meta_kubernetes_pod_name"]
+          target_label  = "pod"
+        }
+      }
+
+      loki.source.kubernetes "pods" {
+        targets    = discovery.relabel.pods.output
+        forward_to = [loki.process.seatlock.receiver]
+      }
+
+      // The services log one JSON object per line (LOG_FORMAT=json): timestamp, level, service, correlationId, logger,
+      // message, exception. Other lines (nginx, Kafka, PostgreSQL) pass through unchanged.
+      loki.process "seatlock" {
+        stage.json {
+          expressions = {
+            level         = "level",
+            correlationId = "correlationId",
+            logger        = "logger",
+            ts            = "timestamp",
+          }
+        }
+        stage.labels {
+          values = { level = "" }
+        }
+        stage.structured_metadata {
+          values = { correlationId = "", logger = "" }
+        }
+        // The application's own timestamp (millisecond precision, set where the event happened)
+        stage.timestamp {
+          source            = "ts"
+          format            = "RFC3339Nano"
+          action_on_failure = "skip"
+        }
+        forward_to = [loki.write.default.receiver]
+      }
+
+      loki.write "default" {
+        endpoint {
+          url = "http://loki.monitoring.svc:3100/loki/api/v1/push"
+        }
+      }
+
+configReloader:
+  resources:
+    requests: {cpu: 5m, memory: 16Mi}
+    limits: {cpu: 50m, memory: 32Mi}
+
+# Least privilege: the chart's default ClusterRole can read every Secret and ConfigMap in the cluster. Alloy needs
+# only to list pods and read their logs, in the two namespaces it collects.
+rbac:
+  create: true
+  namespaces: [seatlock-dev, ingress-nginx]
+  rules:
+    - apiGroups: [""]
+      resources: [pods, pods/log]
+      verbs: [get, list, watch]
+  clusterRules: []
+
+# The PodLogs CRD is for another collection mode; not used
+crds:
+  create: false
+
+# Alloy's own metrics (queue, dropped lines, sent bytes) for Prometheus
+serviceMonitor:
+  enabled: true
+  additionalLabels:
+    release: monitoring
+  interval: 30s

@@ -1,0 +1,40 @@
+# Grafana Alloy: ships seatlock-dev's (and ingress-nginx's) pod logs to Loki, release "alloy" in namespace
+# "monitoring". Chart pinned; values from this repository. See monitoring/alloy.yaml (non-root, API tailing).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: alloy
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: https://grafana.github.io/helm-charts
+      chart: alloy
+      # 1.16.0 = Alloy v1.22.0 (checked 7 Dec 2026)
+      targetRevision: 1.16.0
+      helm:
+        releaseName: alloy
+        valueFiles:
+          - $values/monitoring/alloy.yaml
+    - repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

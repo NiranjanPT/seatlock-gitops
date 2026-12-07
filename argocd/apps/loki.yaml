@@ -1,0 +1,40 @@
+# Loki (monolithic, filesystem, 48 h) for SeatLock's logs, release "loki" in namespace "monitoring". Chart pinned from
+# grafana-community (where the Loki chart moved in March 2026); values from this repository. See monitoring/loki.yaml.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: loki
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: https://grafana-community.github.io/helm-charts
+      chart: loki
+      # 21.6.6 = Loki 3.7.11 (checked 7 Dec 2026)
+      targetRevision: 21.6.6
+      helm:
+        releaseName: loki
+        valueFiles:
+          - $values/monitoring/loki.yaml
+    - repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

@@ -1,0 +1,84 @@
+# Loki: central logs for SeatLock (the services' JSON logs, with correlationId) on minikube. Chart version pinned in
+# argocd/apps/loki.yaml (release "loki", namespace "monitoring"). Alloy (monitoring/alloy.yaml) ships the logs here;
+# Grafana queries it (datasource "Loki" in monitoring/kube-prometheus-stack.yaml).
+#
+# The chart moved to grafana-community in March 2026 (the grafana/loki chart is kept for Enterprise Logs only).
+#
+# Sized for the 7 GiB node: Loki's monolithic mode (every component in one process, one replica) on the local
+# filesystem, 48 h of logs, and none of the extras the chart turns on by default (memcached chunk and result caches
+# sized in GB, an nginx gateway, a canary DaemonSet, a test pod, a rules sidecar) (P15 F9).
+deploymentMode: Monolithic
+
+loki:
+  # One tenant, in-cluster only (no Ingress): nothing to separate. Multi-tenant Loki sends X-Scope-OrgID per request.
+  auth_enabled: false
+  commonConfig:
+    replication_factor: 1
+  storage:
+    type: filesystem
+  schemaConfig:
+    configs:
+      - from: "2026-12-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13
+        index:
+          prefix: index_
+          period: 24h
+  limits_config:
+    # Logs older than this are deleted by the compactor (below)
+    retention_period: 48h
+    # correlationId and logger travel as structured metadata (not labels: one stream per request id would explode
+    # the index); this is the default in Loki 3, stated because the design depends on it
+    allow_structured_metadata: true
+    # A runaway log loop cannot fill the disk faster than this
+    ingestion_rate_mb: 4
+    ingestion_burst_size_mb: 8
+    reject_old_samples: true
+    reject_old_samples_max_age: 48h
+    max_query_lookback: 48h
+    volume_enabled: true
+  compactor:
+    retention_enabled: true
+    delete_request_store: filesystem
+    working_directory: /var/loki/compactor
+  analytics:
+    reporting_enabled: false
+
+singleBinary:
+  replicas: 1
+  # The rules sidecar loads Loki alerting rules from ConfigMaps; we alert from Prometheus only
+  sidecar: false
+  persistence:
+    enabled: true
+    size: 2Gi
+  resources:
+    requests: {cpu: 50m, memory: 192Mi}
+    limits: {cpu: "1", memory: 384Mi}
+
+# The other deployment modes' components: none in monolithic mode
+read:
+  replicas: 0
+write:
+  replicas: 0
+backend:
+  replicas: 0
+
+gateway:
+  enabled: false
+chunksCache:
+  enabled: false
+resultsCache:
+  enabled: false
+lokiCanary:
+  enabled: false
+test:
+  enabled: false
+
+# Loki's own metrics for Prometheus (kube-prometheus-stack selects monitors by `release: monitoring`)
+monitoring:
+  serviceMonitor:
+    enabled: true
+    labels:
+      release: monitoring
+    interval: 30s
