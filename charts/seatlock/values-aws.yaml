@@ -15,7 +15,7 @@ global:
 # The Elastic IP's sslip.io name (Terraform output public_url; `make aws-status` warns if they differ). Everything
 # browser-facing derives from it: the Ingress host, the CSP (wss://), CORS and WebSocket origins, and the refresh
 # cookie's Secure flag (https). The S3 bucket's CORS origin is the same value, from Terraform.
-publicUrl: https://203-0-113-10.sslip.io
+publicUrl: https://54-253-95-49.sslip.io
 
 s3:
   # Real S3: no endpoint override; catalog-service gets credentials from the instance profile (IMDSv2)
@@ -53,7 +53,7 @@ ingress:
   traefik:
     enabled: true
     # le-staging while a new host is being set up (no rate limits, untrusted certificate), then le (Let's Encrypt)
-    certResolver: le
+    certResolver: le-staging
 
 infra:
   # In the cluster on the node (cost: no RDS/ElastiCache/MSK): PostgreSQL, Redis, Kafka, Mailpit (the saga's emails
