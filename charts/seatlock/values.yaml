@@ -229,6 +229,25 @@ ingress:
     annotations: {}
 
 # ---------------------------------------------------------------------------------------------------------- policies
+# SeatLock's alert rules and Grafana dashboards (P15), for kube-prometheus-stack (seatlock-gitops argocd/apps/
+# monitoring.yaml). The rules need the PrometheusRule CRD; the dashboards are plain ConfigMaps for Grafana's sidecar.
+monitoring:
+  # Where kube-prometheus-stack runs: its pods are included in the restart/OOMKilled/PVC alerts
+  namespace: monitoring
+  rules:
+    enabled: false
+    # Prometheus selects rules by this label
+    labels:
+      release: monitoring
+    # Each alert's runbook_url is <this>#<alertname in lowercase>
+    runbookBaseUrl: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md
+    # HostDiskLow: the 8 GB stop rule (8 GiB, as `df -BG` counts)
+    hostDiskMinFreeBytes: 8589934592
+  dashboards:
+    enabled: false
+    # Grafana folder (sidecar annotation grafana_folder)
+    folder: SeatLock
+
 serviceMonitor:
   # Needs the ServiceMonitor CRD from kube-prometheus-stack (P15). Prometheus selects monitors by this label.
   enabled: false

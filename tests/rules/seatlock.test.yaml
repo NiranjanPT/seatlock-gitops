@@ -1,0 +1,237 @@
+# Unit tests for SeatLock's alert rules (charts/seatlock/templates/monitoring/prometheusrule.yaml), run by
+# scripts/validate.sh with `promtool test rules`. The rule file is the chart's rendered PrometheusRule spec
+# (validate.sh extracts it to build/validate/rules/seatlock.yaml). Each alert fires on the failure it is written for,
+# stays quiet on the healthy (or merely noisy) case, and renders the exact Slack text.
+rule_files:
+  - ../../build/validate/rules/seatlock.yaml
+evaluation_interval: 30s
+
+tests:
+  # The breaker cycles open -> half-open -> open while Redis stays down: "not closed" keeps the alert's timer going,
+  # where an alert on state="open" would reset on every half-open scrape. A closed breaker (catalog) never alerts.
+  - name: RedisCircuitBreakerOpen fires on a flapping open/half-open breaker, not on a closed one
+    interval: 30s
+    input_series:
+      - series: 'resilience4j_circuitbreaker_state{namespace="seatlock-dev",application="gateway",name="redis",state="closed"}'
+        values: '1 0x12'
+      - series: 'resilience4j_circuitbreaker_state{namespace="seatlock-dev",application="gateway",name="redis",state="open"}'
+        values: '0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'resilience4j_circuitbreaker_state{namespace="seatlock-dev",application="catalog-service",name="redis",state="closed"}'
+        values: '1x12'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RedisCircuitBreakerOpen
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: RedisCircuitBreakerOpen
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: seatlock-dev, application: gateway}
+            exp_annotations:
+              summary: Redis circuit breaker open in gateway
+              description: >-
+                gateway has stopped calling Redis for over 1 minute (breaker open or half-open). It runs on its
+                fallback: holds use the database guard, the catalog reads the database, the gateway lets requests
+                through without rate limiting.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#rediscircuitbreakeropen
+
+  - name: RedisDown after one minute of redis_up 0
+    interval: 30s
+    input_series:
+      - series: 'redis_up{namespace="seatlock-dev",job="redis-exporter",instance="10.0.0.1:9121"}'
+        values: '1 0x6'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: RedisDown
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: RedisDown
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: seatlock-dev}
+            exp_annotations:
+              summary: Redis is down
+              description: >-
+                redis-exporter cannot reach Redis. Seat locks fall back to the database guard, the catalog cache is
+                skipped and the gateway rate limiter fails OPEN (no limits).
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#redisdown
+
+  # catalog-service scaled to 0: its target (and so its `up` series) disappears; the four others are scraped
+  - name: SeatlockServiceMissing names the service that has no target
+    interval: 30s
+    input_series:
+      - series: 'up{namespace="seatlock-dev",job="gateway"}'
+        values: '1x8'
+      - series: 'up{namespace="seatlock-dev",job="auth-service"}'
+        values: '1x8'
+      - series: 'up{namespace="seatlock-dev",job="booking-service"}'
+        values: '1x8'
+      - series: 'up{namespace="seatlock-dev",job="notification-service"}'
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: SeatlockServiceMissing
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SeatlockServiceMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: seatlock-dev, job: catalog-service, application: catalog-service}
+            exp_annotations:
+              summary: catalog-service has no running instance
+              description: >-
+                Prometheus has had no catalog-service target in seatlock-dev for 2 minutes: no pod is running (or it
+                is not selected by the ServiceMonitor).
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#seatlockservicemissing
+
+  - name: SeatlockServiceDown when a scrape keeps failing
+    interval: 30s
+    input_series:
+      - series: 'up{namespace="seatlock-dev",job="booking-service",pod="booking-service-abc"}'
+        values: '1 0x6'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SeatlockServiceDown
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: seatlock-dev, job: booking-service, pod: booking-service-abc,
+                         application: booking-service}
+            exp_annotations:
+              summary: booking-service is down (scrape failing)
+              description: Prometheus has not been able to scrape booking-service (booking-service-abc) for 1 minute.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#seatlockservicedown
+
+  # A stuck event: the age grows past 60 s and stays there for 2 minutes. A busy but draining outbox (age < 1 s) is fine.
+  - name: OutboxBacklogOld on a stuck event only
+    interval: 30s
+    input_series:
+      - series: 'seatlock_outbox_oldest_pending_age_seconds{namespace="seatlock-dev",application="booking-service",pod="booking-1"}'
+        values: '0 0 30 60 90 120 150 180 210'
+    alert_rule_test:
+      - eval_time: 3m30s
+        alertname: OutboxBacklogOld
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: OutboxBacklogOld
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: seatlock-dev, application: booking-service}
+            exp_annotations:
+              summary: 'Outbox: oldest unpublished event is 3m 30s old'
+              description: >-
+                An event has waited in booking-service's outbox for over a minute (normally under a second). Booking
+                confirmation emails are delayed; nothing is lost (the relay retries).
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#outboxbacklogold
+
+  # One dead letter at 15 min: fires at once, resolves when it leaves the 10-minute window
+  - name: NotificationDeadLetters fires on one dead letter and resolves after its window
+    interval: 30s
+    input_series:
+      - series: 'seatlock_notifications_dead_lettered_total{namespace="seatlock-dev",application="notification-service",topic="booking.confirmed"}'
+        values: '0x30 1x40'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: NotificationDeadLetters
+        exp_alerts: []
+      # Prometheus 3 range selectors are left-open: at 25m the window (15m, 25m] no longer holds the 0 sample
+      - eval_time: 20m
+        alertname: NotificationDeadLetters
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: seatlock-dev, application: notification-service, topic: booking.confirmed}
+            exp_annotations:
+              summary: 1 event(s) from booking.confirmed dead-lettered
+              description: >-
+                notification-service gave up on events from booking.confirmed after every retry and wrote them to
+                booking.confirmed.DLT in the last 10 minutes: those customers got no email. Resolves 10 minutes after
+                the last one.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#notificationdeadletters
+      - eval_time: 26m
+        alertname: NotificationDeadLetters
+        exp_alerts: []
+
+  # auth: 2 req/s with 20 % 5xx -> fires after 5 min. catalog: every request fails, but only 2 a minute (below the
+  # minimum-traffic guard) -> quiet.
+  - name: SeatlockHigh5xxRatio with the minimum-traffic guard
+    interval: 30s
+    input_series:
+      - series: 'http_server_requests_seconds_count{namespace="seatlock-dev",application="auth-service",uri="/api/v1/auth/login",status="200"}'
+        values: '0+48x20'
+      - series: 'http_server_requests_seconds_count{namespace="seatlock-dev",application="auth-service",uri="/api/v1/auth/login",status="500"}'
+        values: '0+12x20'
+      - series: 'http_server_requests_seconds_count{namespace="seatlock-dev",application="catalog-service",uri="/api/v1/movies",status="500"}'
+        values: '0+1x20'
+      - series: 'http_server_requests_seconds_count{namespace="seatlock-dev",application="auth-service",uri="/actuator/health/**",status="503"}'
+        values: '0+100x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: SeatlockHigh5xxRatio
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: SeatlockHigh5xxRatio
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: seatlock-dev, application: auth-service}
+            exp_annotations:
+              summary: 'auth-service: 20% of requests fail with 5xx'
+              description: >-
+                More than 5 % of auth-service requests answered 5xx for 5 minutes (only counted above 3 requests a
+                minute, so one error in a quiet minute does not page).
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#seatlockhigh5xxratio
+
+  - name: PodOOMKilled when the last termination was an OOM kill and it restarted
+    interval: 30s
+    input_series:
+      - series: 'kube_pod_container_status_last_terminated_reason{namespace="seatlock-dev",pod="booking-service-x",container="booking-service",reason="OOMKilled"}'
+        values: '1x10'
+      - series: 'kube_pod_container_status_restarts_total{namespace="seatlock-dev",pod="booking-service-x",container="booking-service"}'
+        values: '0 0 1x8'
+      # An old OOM kill, no restart in the window: quiet
+      - series: 'kube_pod_container_status_last_terminated_reason{namespace="monitoring",pod="loki-0",container="loki",reason="OOMKilled"}'
+        values: '1x10'
+      - series: 'kube_pod_container_status_restarts_total{namespace="monitoring",pod="loki-0",container="loki"}'
+        values: '3x10'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: PodOOMKilled
+        exp_alerts:
+          - exp_labels: {severity: critical, namespace: seatlock-dev, pod: booking-service-x, container: booking-service}
+            exp_annotations:
+              summary: booking-service-x was OOMKilled
+              description: >-
+                Container booking-service of booking-service-x (seatlock-dev) hit its memory limit and was killed in
+                the last 15 minutes.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#podoomkilled
+
+  - name: HostDiskLow below the 8 GiB stop rule, quiet above it
+    interval: 30s
+    input_series:
+      - series: 'node_filesystem_avail_bytes{instance="192.168.49.2:9100",mountpoint="/",fstype="ext4"}'
+        values: '9663676416x4 7516192768x12'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: HostDiskLow
+        exp_alerts: []
+      - eval_time: 7m30s
+        alertname: HostDiskLow
+        exp_alerts:
+          - exp_labels: {severity: warning, instance: "192.168.49.2:9100"}
+            exp_annotations:
+              summary: Only 7GiB free on the node disk
+              description: >-
+                Free space on / is below the 8 GB stop rule. minikube's kubelet does not evict on disk pressure, so a
+                full disk is the first symptom: free space before pulling images or writing more data.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#hostdisklow
+
+  - name: RateLimiterFailOpen as soon as a request is let through unchecked
+    interval: 30s
+    input_series:
+      - series: 'seatlock_gateway_rate_limit_total{namespace="seatlock-dev",application="gateway",policy="auth",outcome="fail_open"}'
+        values: '0x20 6x20'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: RateLimiterFailOpen
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: RateLimiterFailOpen
+        exp_alerts:
+          - exp_labels: {severity: warning, namespace: seatlock-dev, application: gateway}
+            exp_annotations:
+              summary: Gateway rate limiting is failing open
+              description: >-
+                6 requests in the last 5 minutes went through WITHOUT a rate-limit check (Redis unreachable), the
+                login brute-force limit included.
+              runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#ratelimiterfailopen

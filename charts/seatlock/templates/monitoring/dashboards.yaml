@@ -1,0 +1,31 @@
+{{- /*
+SeatLock's Grafana dashboards (P15) as code: every dashboards/*.json becomes a ConfigMap labelled grafana_dashboard=1,
+which kube-prometheus-stack's Grafana sidecar loads (it watches all namespaces) into the folder named by the
+grafana_folder annotation. Edit the JSON in git (or export it from Grafana after a change in the UI): a dashboard
+changed only in Grafana is lost on the next restart, by design.
+*/}}
+{{- if .Values.monitoring.dashboards.enabled }}
+{{- $uids := dict }}
+{{- range $path, $_ := .Files.Glob "dashboards/*.json" }}
+{{- $name := base $path | trimSuffix ".json" }}
+{{- /* Checked on every render (helm lint, CI, ArgoCD): valid JSON, a uid (links use it), no uid twice */}}
+{{- $dashboard := $.Files.Get $path | fromJson }}
+{{- if hasKey $dashboard "Error" }}{{ fail (printf "%s is not valid JSON: %s" $path $dashboard.Error) }}{{ end }}
+{{- if not $dashboard.uid }}{{ fail (printf "%s has no uid" $path) }}{{ end }}
+{{- if hasKey $uids $dashboard.uid }}{{ fail (printf "%s: uid %s is already used by %s" $path $dashboard.uid (get $uids $dashboard.uid)) }}{{ end }}
+{{- $_ := set $uids $dashboard.uid $path }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: seatlock-dashboard-{{ $name }}
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "seatlock-dashboards") | nindent 4 }}
+    grafana_dashboard: "1"
+  annotations:
+    grafana_folder: {{ $.Values.monitoring.dashboards.folder | quote }}
+data:
+  seatlock-{{ $name }}.json: |-
+{{ $.Files.Get $path | indent 4 }}
+{{- end }}
+{{- end }}

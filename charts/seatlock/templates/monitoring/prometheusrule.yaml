@@ -1,0 +1,270 @@
+{{- /*
+SeatLock's alerts (P15), evaluated by kube-prometheus-stack's Prometheus (it selects rules by `release: monitoring`)
+and routed by Alertmanager to Slack #seatlock-alerts, firing AND resolved. Every alert has:
+  severity      critical = users are affected now / data at risk; warning = degraded, act within the hour
+  summary       one line for the Slack title
+  description   what is happening, with the numbers
+  runbook_url   docs/runbooks.md#<alertname, lowercase> in the seatlock repository: first checks, causes, fix
+Labels: namespace and, where it makes sense, application (the service), so Alertmanager groups one notification per
+alert and service. No pod/user/seat ids as labels.
+
+Tests: seatlock-gitops tests/rules/*.yaml (promtool test rules, in scripts/validate.sh): each alert fires on the
+failure it is written for and stays quiet on the healthy case.
+*/}}
+{{- if .Values.monitoring.rules.enabled }}
+{{- $ns := .Release.Namespace }}
+{{- $mon := .Values.monitoring.namespace }}
+{{- $rb := .Values.monitoring.rules.runbookBaseUrl }}
+{{- $java := list }}
+{{- range $name, $app := .Values.apps }}{{ if and $app.enabled (eq $app.kind "java") }}{{ $java = append $java $name }}{{ end }}{{ end }}
+{{- $javaRe := join "|" $java }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: seatlock
+  labels:
+    {{- include "seatlock.labels" (dict "ctx" $ "component" "seatlock-alerts") | nindent 4 }}
+    {{- with .Values.monitoring.rules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    # ---------------------------------------------------------------------------------------------- availability
+    - name: seatlock.availability
+      rules:
+        - alert: SeatlockServiceDown
+          # The pod exists but Prometheus cannot scrape it (crashed, hung, not listening)
+          expr: |
+            label_replace(up{namespace="{{ $ns }}", job=~"{{ $javaRe }}"} == 0, "application", "$1", "job", "(.*)")
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`'{{ $labels.application }} is down (scrape failing)'`}}
+            description: {{`'Prometheus has not been able to scrape {{ $labels.application }} ({{ $labels.pod }}) for 1 minute.'`}}
+            runbook_url: {{ $rb }}#seatlockservicedown
+        {{- range $svc := $java }}
+        - alert: SeatlockServiceMissing
+          # No target at all: scaled to 0, every pod gone, or the ServiceMonitor no longer matches
+          expr: |
+            absent(up{namespace="{{ $ns }}", job="{{ $svc }}"})
+          for: 2m
+          labels:
+            severity: critical
+            application: {{ $svc }}
+          annotations:
+            summary: '{{ $svc }} has no running instance'
+            description: 'Prometheus has had no {{ $svc }} target in {{ $ns }} for 2 minutes: no pod is running (or it is not selected by the ServiceMonitor).'
+            runbook_url: {{ $rb }}#seatlockservicemissing
+        {{- end }}
+        - alert: RedisDown
+          expr: |
+            max by (namespace) (redis_up{namespace="{{ $ns }}"}) == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: Redis is down
+            description: 'redis-exporter cannot reach Redis. Seat locks fall back to the database guard, the catalog cache is skipped and the gateway rate limiter fails OPEN (no limits).'
+            runbook_url: {{ $rb }}#redisdown
+        - alert: RedisCircuitBreakerOpen
+          # "Not closed" for a minute: while Redis stays down the breaker cycles open -> half-open (after 10 s) ->
+          # open; an alert on state="open" alone would keep resetting its `for` on the half-open scrapes
+          expr: |
+            max by (namespace, application) (resilience4j_circuitbreaker_state{namespace="{{ $ns }}", name="redis", state="closed"}) == 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`'Redis circuit breaker open in {{ $labels.application }}'`}}
+            description: {{`'{{ $labels.application }} has stopped calling Redis for over 1 minute (breaker open or half-open). It runs on its fallback: holds use the database guard, the catalog reads the database, the gateway lets requests through without rate limiting.'`}}
+            runbook_url: {{ $rb }}#rediscircuitbreakeropen
+        - alert: RateLimiterFailOpen
+          expr: |
+            sum by (namespace, application) (increase(seatlock_gateway_rate_limit_total{namespace="{{ $ns }}", outcome="fail_open"}[5m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Gateway rate limiting is failing open
+            description: {{`'{{ $value | printf "%.0f" }} requests in the last 5 minutes went through WITHOUT a rate-limit check (Redis unreachable), the login brute-force limit included.'`}}
+            runbook_url: {{ $rb }}#ratelimiterfailopen
+
+    # ---------------------------------------------------------------------------------------------- RED
+    - name: seatlock.red
+      rules:
+        - alert: SeatlockHigh5xxRatio
+          expr: |
+            (
+              sum by (namespace, application) (rate(http_server_requests_seconds_count{namespace="{{ $ns }}", uri!~"/actuator.*", status=~"5.."}[5m]))
+              /
+              sum by (namespace, application) (rate(http_server_requests_seconds_count{namespace="{{ $ns }}", uri!~"/actuator.*"}[5m]))
+            ) > 0.05
+            and
+            sum by (namespace, application) (rate(http_server_requests_seconds_count{namespace="{{ $ns }}", uri!~"/actuator.*"}[5m])) > 0.05
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $labels.application }}: {{ $value | humanizePercentage }} of requests fail with 5xx'`}}
+            description: {{`'More than 5 % of {{ $labels.application }} requests answered 5xx for 5 minutes (only counted above 3 requests a minute, so one error in a quiet minute does not page).'`}}
+            runbook_url: {{ $rb }}#seatlockhigh5xxratio
+        - alert: SeatlockHighP95Latency
+          # The services; the gateway is measured per route below (it records proxied calls as uri=UNKNOWN)
+          expr: |
+            histogram_quantile(0.95,
+              sum by (namespace, application, le) (rate(http_server_requests_seconds_bucket{namespace="{{ $ns }}", application!="gateway", uri!~"/actuator.*"}[5m]))
+            ) > 1
+            and
+            sum by (namespace, application) (rate(http_server_requests_seconds_count{namespace="{{ $ns }}", application!="gateway", uri!~"/actuator.*"}[5m])) > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $labels.application }} p95 latency is {{ $value | humanizeDuration }}'`}}
+            description: {{`'The 95th percentile of {{ $labels.application }} requests has been above 1 s for 10 minutes.'`}}
+            runbook_url: {{ $rb }}#seatlockhighp95latency
+        - alert: GatewayHighP95Latency
+          # Per route, the backend's time included; the WebSocket route is excluded (its "request" lasts the session)
+          expr: |
+            label_replace(
+              histogram_quantile(0.95,
+                sum by (namespace, routeId, le) (rate(spring_cloud_gateway_requests_seconds_bucket{namespace="{{ $ns }}", routeId!="booking-ws"}[5m]))
+              ) > 1
+              and
+              sum by (namespace, routeId) (rate(spring_cloud_gateway_requests_seconds_count{namespace="{{ $ns }}", routeId!="booking-ws"}[5m])) > 0.05,
+            "application", "gateway", "", "")
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'Gateway route {{ $labels.routeId }}: p95 is {{ $value | humanizeDuration }}'`}}
+            description: {{`'The 95th percentile through the gateway on route {{ $labels.routeId }} has been above 1 s for 10 minutes.'`}}
+            runbook_url: {{ $rb }}#gatewayhighp95latency
+        - alert: CheckoutSlow
+          expr: |
+            histogram_quantile(0.95,
+              sum by (namespace, application, le) (rate(seatlock_checkout_duration_seconds_bucket{namespace="{{ $ns }}", outcome!="replayed"}[10m]))
+            ) > 3
+            and
+            sum by (namespace, application) (rate(seatlock_checkout_duration_seconds_count{namespace="{{ $ns }}", outcome!="replayed"}[10m])) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'Checkout p95 is {{ $value | humanizeDuration }}'`}}
+            description: 'The 95th percentile of the checkout saga (hold check, payment, confirm) has been above 3 s for 10 minutes. Holds expire after 5 minutes: slow checkouts turn into failed bookings.'
+            runbook_url: {{ $rb }}#checkoutslow
+
+    # ---------------------------------------------------------------------------------------------- messaging
+    - name: seatlock.messaging
+      rules:
+        - alert: OutboxBacklogOld
+          expr: |
+            max by (namespace, application) (seatlock_outbox_oldest_pending_age_seconds{namespace="{{ $ns }}"}) > 60
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'Outbox: oldest unpublished event is {{ $value | humanizeDuration }} old'`}}
+            description: 'An event has waited in booking-service''s outbox for over a minute (normally under a second). Booking confirmation emails are delayed; nothing is lost (the relay retries).'
+            runbook_url: {{ $rb }}#outboxbacklogold
+        - alert: NotificationDeadLetters
+          expr: |
+            sum by (namespace, application, topic) (increase(seatlock_notifications_dead_lettered_total{namespace="{{ $ns }}"}[10m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $value | printf "%.0f" }} event(s) from {{ $labels.topic }} dead-lettered'`}}
+            description: {{`'notification-service gave up on events from {{ $labels.topic }} after every retry and wrote them to {{ $labels.topic }}.DLT in the last 10 minutes: those customers got no email. Resolves 10 minutes after the last one.'`}}
+            runbook_url: {{ $rb }}#notificationdeadletters
+        - alert: KafkaConsumerLag
+          expr: |
+            sum by (namespace, consumergroup, topic) (kafka_consumergroup_lag{namespace="{{ $ns }}"}) > 100
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $labels.consumergroup }} is {{ $value }} messages behind on {{ $labels.topic }}'`}}
+            description: {{`'Consumer group {{ $labels.consumergroup }} has had more than 100 unread messages on {{ $labels.topic }} for 5 minutes (broker view, kafka-exporter).'`}}
+            runbook_url: {{ $rb }}#kafkaconsumerlag
+        - alert: RefundsPending
+          expr: |
+            max by (namespace, application) (seatlock_refunds_pending{namespace="{{ $ns }}"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $value }} refund(s) pending for over 5 minutes'`}}
+            description: 'A failed checkout was charged and its refund has not gone through for 5 minutes.'
+            runbook_url: {{ $rb }}#refundspending
+
+    # ---------------------------------------------------------------------------------------------- Kubernetes
+    - name: seatlock.kubernetes
+      rules:
+        - alert: PodRestarting
+          expr: |
+            sum by (namespace, pod, container) (increase(kube_pod_container_status_restarts_total{namespace=~"{{ $ns }}|{{ $mon }}"}[15m])) > 2
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'{{ $labels.pod }} restarted {{ $value | humanize }} times in 15 minutes'`}}
+            description: {{`'Container {{ $labels.container }} of {{ $labels.pod }} ({{ $labels.namespace }}) keeps restarting (crash loop or failing liveness probe).'`}}
+            runbook_url: {{ $rb }}#podrestarting
+        - alert: PodOOMKilled
+          expr: |
+            (max by (namespace, pod, container) (kube_pod_container_status_last_terminated_reason{namespace=~"{{ $ns }}|{{ $mon }}", reason="OOMKilled"}) == 1)
+            and on (namespace, pod, container)
+            (increase(kube_pod_container_status_restarts_total{namespace=~"{{ $ns }}|{{ $mon }}"}[15m]) > 0)
+          labels:
+            severity: critical
+          annotations:
+            summary: {{`'{{ $labels.pod }} was OOMKilled'`}}
+            description: {{`'Container {{ $labels.container }} of {{ $labels.pod }} ({{ $labels.namespace }}) hit its memory limit and was killed in the last 15 minutes.'`}}
+            runbook_url: {{ $rb }}#podoomkilled
+        - alert: HpaAtMax
+          expr: |
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_current_replicas{namespace="{{ $ns }}"})
+            >=
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_spec_max_replicas{namespace="{{ $ns }}"})
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'HPA {{ $labels.horizontalpodautoscaler }} has been at its maximum for 15 minutes'`}}
+            description: {{`'{{ $labels.horizontalpodautoscaler }} cannot add replicas: the load is above what the maximum handles.'`}}
+            runbook_url: {{ $rb }}#hpaatmax
+        - alert: HpaMetricsUnavailable
+          # A new pod has no CPU sample for a minute or two (ArgoCD reports that as Progressing, P14 F15); this alert
+          # catches the case that does not heal: metrics-server broken, so the HPA cannot scale at all
+          expr: |
+            max by (namespace, horizontalpodautoscaler) (kube_horizontalpodautoscaler_status_condition{namespace="{{ $ns }}", condition="ScalingActive", status="false"}) == 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'HPA {{ $labels.horizontalpodautoscaler }} has had no metrics for 10 minutes'`}}
+            description: {{`'{{ $labels.horizontalpodautoscaler }} cannot compute a replica count (ScalingActive=False): it will not scale up under load.'`}}
+            runbook_url: {{ $rb }}#hpametricsunavailable
+        - alert: HostDiskLow
+          # On minikube (docker driver) the node's / is the host's disk: the 8 GB stop rule as an alert
+          expr: |
+            min by (instance) (node_filesystem_avail_bytes{mountpoint="/"}) < {{ .Values.monitoring.rules.hostDiskMinFreeBytes }}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'Only {{ $value | humanize1024 }}B free on the node disk'`}}
+            description: 'Free space on / is below the 8 GB stop rule. minikube''s kubelet does not evict on disk pressure, so a full disk is the first symptom: free space before pulling images or writing more data.'
+            runbook_url: {{ $rb }}#hostdisklow
+        - alert: PVCFillingUp
+          # kubelet volume stats exist for CSI volumes (k3s local-path does not report them either; EBS does)
+          expr: |
+            min by (namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes{namespace=~"{{ $ns }}|{{ $mon }}"} / kubelet_volume_stats_capacity_bytes{namespace=~"{{ $ns }}|{{ $mon }}"}) < 0.15
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: {{`'PVC {{ $labels.persistentvolumeclaim }} is {{ $value | humanizePercentage }} free'`}}
+            description: {{`'Volume {{ $labels.persistentvolumeclaim }} ({{ $labels.namespace }}) has less than 15 % free space.'`}}
+            runbook_url: {{ $rb }}#pvcfillingup
+{{- end }}
