@@ -196,11 +196,17 @@ tests:
                 the last 15 minutes.
               runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#podoomkilled
 
-  - name: HostDiskLow below the 8 GiB stop rule, quiet above it
+  # The label set node-exporter really emits on minikube (P15 F16: there is no mountpoint="/", the node's root is
+  # overlayfs). The same disk under two mountpoints is one alert; a small tmpfs never counts.
+  - name: HostDiskLow below the 8 GiB stop rule, one alert per device, quiet above it
     interval: 30s
     input_series:
-      - series: 'node_filesystem_avail_bytes{instance="192.168.49.2:9100",mountpoint="/",fstype="ext4"}'
+      - series: 'node_filesystem_avail_bytes{instance="192.168.49.2:9100",device="/dev/nvme0n1p6",fstype="ext4",mountpoint="/var"}'
         values: '9663676416x4 7516192768x12'
+      - series: 'node_filesystem_avail_bytes{instance="192.168.49.2:9100",device="/dev/nvme0n1p6",fstype="ext4",mountpoint="/data"}'
+        values: '9663676416x4 7516192768x12'
+      - series: 'node_filesystem_avail_bytes{instance="192.168.49.2:9100",device="tmpfs",fstype="tmpfs",mountpoint="/run"}'
+        values: '104857600x16'
     alert_rule_test:
       - eval_time: 2m
         alertname: HostDiskLow
@@ -208,12 +214,12 @@ tests:
       - eval_time: 7m30s
         alertname: HostDiskLow
         exp_alerts:
-          - exp_labels: {severity: warning, instance: "192.168.49.2:9100"}
+          - exp_labels: {severity: warning, instance: "192.168.49.2:9100", device: /dev/nvme0n1p6}
             exp_annotations:
-              summary: Only 7GiB free on the node disk
+              summary: Only 7GiB free on /dev/nvme0n1p6
               description: >-
-                Free space on / is below the 8 GB stop rule. minikube's kubelet does not evict on disk pressure, so a
-                full disk is the first symptom: free space before pulling images or writing more data.
+                Free space on the node's disk is below the 8 GB stop rule. minikube's kubelet does not evict on disk
+                pressure, so a full disk is the first symptom: free space before pulling images or writing more data.
               runbook_url: https://github.com/NiranjanPT/seatlock/blob/main/docs/runbooks.md#hostdisklow
 
   - name: RateLimiterFailOpen as soon as a request is let through unchecked

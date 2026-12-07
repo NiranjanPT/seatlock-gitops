@@ -246,15 +246,16 @@ spec:
             description: {{`'{{ $labels.horizontalpodautoscaler }} cannot compute a replica count (ScalingActive=False): it will not scale up under load.'`}}
             runbook_url: {{ $rb }}#hpametricsunavailable
         - alert: HostDiskLow
-          # On minikube (docker driver) the node's / is the host's disk: the 8 GB stop rule as an alert
+          # On minikube (docker driver) the node's disks are the host's: the 8 GB stop rule as an alert. One series per
+          # real device (the node's own / is overlayfs and not reported; a disk can appear under several mountpoints)
           expr: |
-            min by (instance) (node_filesystem_avail_bytes{mountpoint="/"}) < {{ .Values.monitoring.rules.hostDiskMinFreeBytes }}
+            min by (instance, device) (node_filesystem_avail_bytes{fstype!~"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*"}) < {{ .Values.monitoring.rules.hostDiskMinFreeBytes }}
           for: 5m
           labels:
             severity: warning
           annotations:
-            summary: {{`'Only {{ $value | humanize1024 }}B free on the node disk'`}}
-            description: 'Free space on / is below the 8 GB stop rule. minikube''s kubelet does not evict on disk pressure, so a full disk is the first symptom: free space before pulling images or writing more data.'
+            summary: {{`'Only {{ $value | humanize1024 }}B free on {{ $labels.device }}'`}}
+            description: 'Free space on the node''s disk is below the 8 GB stop rule. minikube''s kubelet does not evict on disk pressure, so a full disk is the first symptom: free space before pulling images or writing more data.'
             runbook_url: {{ $rb }}#hostdisklow
         - alert: PVCFillingUp
           # kubelet volume stats exist for CSI volumes (k3s local-path does not report them either; EBS does)

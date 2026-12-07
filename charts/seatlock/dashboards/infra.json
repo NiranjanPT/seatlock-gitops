@@ -272,7 +272,7 @@
     {
       "id": 5,
       "type": "stat",
-      "title": "Host disk free (/)",
+      "title": "Host disk free",
       "description": "Stop rule: 8 GB free (alert HostDiskLow)",
       "datasource": {
         "type": "prometheus",
@@ -291,7 +291,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "min(node_filesystem_avail_bytes{mountpoint=\"/\", fstype!~\"tmpfs|overlay\"}) or min(node_filesystem_avail_bytes{mountpoint=\"/\"})",
+          "expr": "min(node_filesystem_avail_bytes{fstype!~\"tmpfs|ramfs|overlay|squashfs|nsfs|fuse.*\"})",
           "legendFormat": "__auto",
           "range": false,
           "instant": true
