@@ -1,0 +1,48 @@
+# Monitoring for minikube: kube-prometheus-stack (Prometheus Operator, Prometheus, Alertmanager, Grafana,
+# kube-state-metrics, node-exporter), release "monitoring" in namespace "monitoring". The chart comes from its own
+# Helm repository at a pinned version (Renovate proposes bumps); the values come from this repository ($values), so a
+# change to either is a commit, synced by ArgoCD like the app. Loki and Alloy are their own Applications (loki.yaml,
+# alloy.yaml); SeatLock's ServiceMonitors, rules and dashboards ship with the seatlock chart.
+# Before the first sync: seatlock/scripts/monitoring-secrets.sh (grafana-admin, alertmanager-slack) and k8s-tls.sh.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+  annotations:
+    # Before seatlock-dev's Application (wave 0): the CRDs (ServiceMonitor, PrometheusRule) its chart uses
+    argocd.argoproj.io/sync-wave: "-1"
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      # 94.5.0 = operator v0.95.2, Prometheus v3.16.0, Alertmanager v0.35.1, Grafana 13.3.2 (checked 7 Dec 2026)
+      targetRevision: 94.5.0
+      helm:
+        releaseName: monitoring
+        valueFiles:
+          - $values/monitoring/kube-prometheus-stack.yaml
+    - repoURL: https://github.com/NiranjanPT/seatlock-gitops.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # The Prometheus Operator's CRDs are larger than the 256 KiB last-applied annotation of a client-side apply
+      # (P15 F7): server-side apply has no such annotation
+      - ServerSideApply=true
+    retry:
+      limit: 5
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m

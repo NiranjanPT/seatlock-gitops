@@ -1,0 +1,262 @@
+# kube-prometheus-stack (Prometheus Operator, Prometheus, Alertmanager, Grafana, kube-state-metrics, node-exporter)
+# for minikube. The chart version is pinned in argocd/apps/monitoring.yaml (release "monitoring", namespace
+# "monitoring"); this file is its only values file.
+#
+# Sized for a 7 GiB single-node minikube that already runs SeatLock (~3.7 GiB): one replica of everything, short
+# retention, a 30 s scrape interval, and every component we do not operate switched off (each with its reason below).
+# The SeatLock-specific parts (ServiceMonitors, PrometheusRules, dashboards) live in the seatlock chart, next to the
+# code they observe; this file is the platform.
+#
+# Secrets: none in this file. It names two Secrets created by seatlock/scripts/monitoring-secrets.sh:
+#   grafana-admin       Grafana's admin login
+#   alertmanager-slack  the Slack bot token Alertmanager posts with
+
+# ---- What we scrape ---------------------------------------------------------------------------------------------
+# minikube runs etcd, the scheduler, the controller manager and kube-proxy bound to 127.0.0.1 inside the node: their
+# targets would be permanently DOWN (and their alerts permanently firing). We don't operate minikube's control plane,
+# so they are off, with their rules (P15 F5).
+kubeEtcd:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeControllerManager:
+  enabled: false
+kubeProxy:
+  enabled: false
+# The API server's metrics would be the largest single source of series here (request-duration histograms per verb,
+# resource and scope: tens of thousands) for a control plane we don't operate either (P15 F6). The apiserver rules
+# and the KubeAPIDown alert are gated on this switch.
+kubeApiServer:
+  enabled: false
+windowsMonitoring:
+  enabled: false
+
+kubelet:
+  serviceMonitor:
+    # Container CPU/memory (cAdvisor) every 30 s instead of 10 s: a third of the samples; enough for dashboards and for
+    # alerts with `for:` of minutes. The chart's own relabelings already drop the high-cardinality cAdvisor series.
+    cAdvisorInterval: 30s
+
+# ---- Default rules ---------------------------------------------------------------------------------------------
+defaultRules:
+  rules:
+    # Components switched off above
+    etcd: false
+    kubeControllerManager: false
+    kubeProxy: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeApiserverAvailability: false
+    kubeApiserverBurnrate: false
+    kubeApiserverHistogram: false
+    kubeApiserverSlos: false
+    windows: false
+    # Replaced by SeatLock's own rules (seatlock chart, PrometheusRule "seatlock"), scoped to our namespaces and with
+    # shorter `for:` and runbooks: pod restarts/OOMKilled, HPA at max / without metrics, PVC filling up. Keeping both
+    # would page twice for one problem.
+    kubernetesApps: false
+    kubernetesStorage: false
+    # Kept: general (Watchdog, TargetDown, InfoInhibitor), node and node-exporter, kubelet, kube-state-metrics,
+    # prometheus, prometheus-operator, alertmanager, config reloaders, resources, and the k8s recording rules that the
+    # default dashboards are built on.
+
+# ---- Prometheus Operator ---------------------------------------------------------------------------------------
+prometheusOperator:
+  # The validating webhook for PrometheusRules needs a certificate made by two hook Jobs and a caBundle patched into
+  # the webhook configuration afterwards: under ArgoCD that is a diff on every sync and Jobs that never settle (P15 F8).
+  # Rules are validated before they reach the cluster instead: `promtool check rules` and `promtool test rules` in
+  # seatlock-gitops' scripts/validate.sh (CI).
+  admissionWebhooks:
+    enabled: false
+  # The operator's HTTPS endpoint uses the webhook's certificate; without the webhook it serves plain HTTP (in-cluster
+  # metrics only)
+  tls:
+    enabled: false
+  resources:
+    requests: {cpu: 20m, memory: 48Mi}
+    limits: {cpu: 200m, memory: 128Mi}
+  prometheusConfigReloader:
+    resources:
+      requests: {cpu: 5m, memory: 16Mi}
+      limits: {cpu: 50m, memory: 32Mi}
+
+# ---- Prometheus ------------------------------------------------------------------------------------------------
+prometheus:
+  # No Ingress: Prometheus has no authentication of its own. In-cluster only (Grafana uses it as a datasource);
+  # for its UI: kubectl -n monitoring port-forward svc/prometheus-operated 9090
+  ingress:
+    enabled: false
+  prometheusSpec:
+    replicas: 1
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    # Two days are enough for local dashboards and alert proofs; the size cap protects the disk (stop rule: 8 GB free)
+    retention: 2d
+    retentionSize: 1500MB
+    resources:
+      requests: {cpu: 100m, memory: 384Mi}
+      limits: {cpu: "1", memory: 768Mi}
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          accessModes: [ReadWriteOnce]
+          resources:
+            requests:
+              storage: 2Gi
+    # ServiceMonitors, PodMonitors and PrometheusRules are selected by the label `release: monitoring` (the chart's
+    # default for its own release name), in any namespace. The seatlock chart sets that label on its objects.
+
+# ---- Alertmanager ----------------------------------------------------------------------------------------------
+alertmanager:
+  # No Ingress either (no authentication): kubectl -n monitoring port-forward svc/alertmanager-operated 9093
+  ingress:
+    enabled: false
+  alertmanagerSpec:
+    replicas: 1
+    retention: 24h
+    resources:
+      requests: {cpu: 10m, memory: 32Mi}
+      limits: {cpu: 100m, memory: 64Mi}
+    # Mounted read-only at /etc/alertmanager/secrets/alertmanager-slack/ (key: token). Created by
+    # seatlock/scripts/monitoring-secrets.sh after a live check (auth.test + a test message); never in git.
+    secrets:
+      - alertmanager-slack
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: slack
+      # One notification per alert and service (application label), not one per pod or per series
+      group_by: [alertname, application, namespace]
+      group_wait: 30s
+      group_interval: 2m
+      repeat_interval: 4h
+      routes:
+        # Watchdog always fires (it proves the pipeline is alive); InfoInhibitor only silences info alerts. Neither
+        # is a page.
+        - receiver: "null"
+          matchers: ['alertname =~ "Watchdog|InfoInhibitor"']
+        - receiver: "null"
+          matchers: ['severity = "info"']
+    inhibit_rules:
+      # A critical alert silences the warnings of the same alert name and service
+      - source_matchers: ['severity = "critical"']
+        target_matchers: ['severity = "warning"']
+        equal: [alertname, application, namespace]
+      # Redis down fully explains the fail-open rate limiter. The breaker alerts stay: they say WHICH services are
+      # running on their fallback (and a breaker can open on a slow Redis that is still up).
+      - source_matchers: ['alertname = "RedisDown"']
+        target_matchers: ['alertname = "RateLimiterFailOpen"']
+        equal: [namespace]
+      # A SeatLock service down explains the generic TargetDown for the same job
+      - source_matchers: ['alertname =~ "SeatlockServiceDown|SeatlockServiceMissing"']
+        target_matchers: ['alertname = "TargetDown"']
+        equal: [namespace]
+      # The chart's default: info alerts are silenced while InfoInhibitor fires
+      - source_matchers: ['alertname = "InfoInhibitor"']
+        target_matchers: ['severity = "info"']
+        equal: [namespace]
+    receivers:
+      - name: "null"
+      - name: slack
+        slack_configs:
+          # The Slack app's bot token (chat:write) through chat.postMessage, read from the mounted Secret. Fallback,
+          # only if the bot token cannot post: an incoming webhook stored as key webhook_url, with
+          # `api_url_file: /etc/alertmanager/secrets/alertmanager-slack/webhook_url` instead of the two lines below.
+          - app_token_file: /etc/alertmanager/secrets/alertmanager-slack/token
+            app_url: https://slack.com/api/chat.postMessage
+            channel: "#seatlock-alerts"
+            send_resolved: true
+            title: '{{ template "seatlock.slack.title" . }}'
+            text: '{{ template "seatlock.slack.text" . }}'
+            color: '{{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}danger{{ else }}warning{{ end }}{{ else }}good{{ end }}'
+    templates:
+      - /etc/alertmanager/config/*.tmpl
+  templateFiles:
+    seatlock-slack.tmpl: |-
+      {{ define "seatlock.slack.title" -}}
+      [{{ .Status | toUpper }}{{ if eq .Status "firing" }}:{{ .Alerts.Firing | len }}{{ end }}] {{ .CommonLabels.alertname }}{{ with .CommonLabels.application }} ({{ . }}){{ end }}
+      {{- end }}
+      {{ define "seatlock.slack.text" -}}
+      {{ range .Alerts -}}
+      *{{ if eq .Status "firing" }}:red_circle:{{ else }}:large_green_circle:{{ end }} {{ .Annotations.summary }}*
+      {{ .Annotations.description }}
+      • severity: `{{ .Labels.severity }}`{{ with .Labels.namespace }} · namespace: `{{ . }}`{{ end }}{{ with .Labels.application }} · service: `{{ . }}`{{ end }}
+      • since: {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}{{ if eq .Status "resolved" }} · resolved: {{ .EndsAt.Format "2006-01-02 15:04:05 MST" }}{{ end }}
+      {{ with .Annotations.runbook_url }}• runbook: <{{ . }}|what to do>{{ end }}
+      {{ end }}
+      {{- end }}
+
+# ---- Grafana ---------------------------------------------------------------------------------------------------
+grafana:
+  # The only login: user and password from the Secret (never a password in values). Anonymous access and sign-up
+  # are off below.
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  # Dashboards and datasources are code (ConfigMaps picked up by the sidecars), so Grafana keeps no state worth a
+  # volume: a restart loses only UI preferences.
+  persistence:
+    enabled: false
+  testFramework:
+    enabled: false
+  defaultDashboardsTimezone: browser
+  resources:
+    requests: {cpu: 50m, memory: 192Mi}
+    limits: {cpu: "1", memory: 384Mi}
+  sidecar:
+    resources:
+      requests: {cpu: 10m, memory: 48Mi}
+      limits: {cpu: 100m, memory: 96Mi}
+    dashboards:
+      # ConfigMaps labelled grafana_dashboard=1 in ANY namespace: the seatlock chart ships its dashboards in
+      # seatlock-dev, next to the code they describe
+      searchNamespace: ALL
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    hosts: [grafana.seatlock.local]
+    tls:
+      # The mkcert certificate (seatlock/scripts/k8s-tls.sh adds grafana.seatlock.local and this namespace)
+      - secretName: seatlock-tls
+        hosts: [grafana.seatlock.local]
+  grafana.ini:
+    server:
+      root_url: https://grafana.seatlock.local
+    auth.anonymous:
+      enabled: false
+    users:
+      allow_sign_up: false
+      allow_org_create: false
+    auth:
+      disable_login_form: false
+    security:
+      cookie_secure: true
+      disable_gravatar: true
+    analytics:
+      check_for_updates: false
+      reporting_enabled: false
+      feedback_links_enabled: false
+  # Loki (argocd/apps/loki.yaml) for the logs dashboard and Explore
+  additionalDataSources:
+    - name: Loki
+      uid: loki
+      type: loki
+      access: proxy
+      url: http://loki.monitoring.svc:3100
+      jsonData:
+        maxLines: 1000
+
+# ---- Exporters bundled with the chart --------------------------------------------------------------------------
+kube-state-metrics:
+  resources:
+    requests: {cpu: 10m, memory: 48Mi}
+    limits: {cpu: 200m, memory: 96Mi}
+prometheus-node-exporter:
+  resources:
+    requests: {cpu: 10m, memory: 24Mi}
+    limits: {cpu: 200m, memory: 48Mi}
