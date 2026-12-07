@@ -15,6 +15,11 @@
     "dependencies"
   ],
   "prConcurrentLimit": 5,
+  "argocd": {
+    "managerFilePatterns": [
+      "/^argocd/apps/.+\\.yaml$/"
+    ]
+  },
   "customManagers": [
     {
       "customType": "regex",
@@ -30,12 +35,12 @@
     },
     {
       "customType": "regex",
-      "description": "Plain image references in the chart's infra values (image: name:tag)",
+      "description": "Image references in the chart's values (image: name:tag[@digest]), the exporters included",
       "managerFilePatterns": [
         "/^charts/seatlock/values\\.yaml$/"
       ],
       "matchStrings": [
-        "image: (?<depName>[a-z0-9./-]+):(?<currentValue>[A-Za-z0-9._-]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\\s"
+        "image: (?<depName>[a-z0-9._/-]+):(?<currentValue>[A-Za-z0-9._-]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?\\s"
       ],
       "datasourceTemplate": "docker"
     },
@@ -69,9 +74,23 @@
         "redis",
         "apache/kafka",
         "axllent/mailpit",
-        "curlimages/curl"
+        "curlimages/curl",
+        "quay.io/prometheuscommunity/postgres-exporter",
+        "oliver006/redis_exporter",
+        "danielqsj/kafka-exporter"
       ],
       "groupName": "dev infrastructure images"
+    },
+    {
+      "description": "The monitoring charts (argocd/apps: kube-prometheus-stack, Loki, Alloy) are pinned Helm chart versions. One PR each, never grouped: a chart bump can change CRDs or defaults. When kube-prometheus-stack moves, also move the Prometheus/Alertmanager images validate.sh tests the rules with (same versions as the chart deploys).",
+      "matchManagers": [
+        "argocd"
+      ],
+      "groupName": null,
+      "labels": [
+        "dependencies",
+        "monitoring"
+      ]
     },
     {
       "description": "Major versions of infrastructure need a migration (PostgreSQL data, Kafka): a separate PR, never grouped",
