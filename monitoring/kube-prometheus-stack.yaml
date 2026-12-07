@@ -206,9 +206,11 @@ grafana:
     requests: {cpu: 50m, memory: 192Mi}
     limits: {cpu: "1", memory: 384Mi}
   sidecar:
+    # Steady state ~20 Mi each, but the first LIST of every labelled ConfigMap/Secret in the cluster (the chart's ~27
+    # dashboards are large JSON) peaks well above that: 96 Mi was OOMKilled 5 times each on the first install (P15 F15)
     resources:
       requests: {cpu: 10m, memory: 48Mi}
-      limits: {cpu: 100m, memory: 96Mi}
+      limits: {cpu: 200m, memory: 256Mi}
     dashboards:
       # ConfigMaps labelled grafana_dashboard=1 in ANY namespace: the seatlock chart ships its dashboards in
       # seatlock-dev, next to the code they describe
