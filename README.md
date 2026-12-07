@@ -10,6 +10,7 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
                                                      │ ArgoCD polls every 3 min
                                                      ▼
                                    minikube: namespace seatlock-dev (auto-sync, prune, self-heal)
+                                             namespace monitoring  (Prometheus, Alertmanager → Slack, Grafana, Loki, Alloy)
 ```
 
 ## Layout
@@ -21,9 +22,14 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
 | `charts/seatlock/values-aws.yaml` | k3s on EC2: a **skeleton** until P16 (it renders and validates; nothing deploys it yet) |
 | `argocd/root.yaml` | App of apps, applied once by `make argocd-up`; syncs everything in `argocd/apps/` |
 | `argocd/apps/seatlock-dev.yaml` | The chart + `values-dev.yaml` → namespace `seatlock-dev` |
+| `argocd/apps/monitoring.yaml` | kube-prometheus-stack (pinned chart) + `monitoring/kube-prometheus-stack.yaml` → namespace `monitoring` (release `monitoring`) |
+| `argocd/apps/loki.yaml`, `alloy.yaml` | Loki (monolithic, filesystem, 48 h) and Alloy (pod logs → Loki), pinned charts + `monitoring/*.yaml` |
+| `monitoring/` | The platform's values: what is scraped, retention, Alertmanager routing to Slack, Grafana (login only from a Secret) |
+| `charts/seatlock/templates/monitoring/`, `charts/seatlock/dashboards/` | SeatLock's alert rules (PrometheusRule, each with a runbook link) and six Grafana dashboards (JSON → ConfigMaps) |
+| `tests/rules/` | `promtool test rules`: each alert fires on its failure, stays quiet when healthy, renders the exact Slack text |
 | `bootstrap/argocd/` | ArgoCD's own Helm values and pinned chart version (`versions.env`) |
-| `scripts/validate.sh` | `helm lint --strict` + `helm template` + `kubeconform -strict` for every values combination |
-| `Jenkinsfile` | Runs `validate.sh` for every branch (Jenkins job `seatlock-gitops`) |
+| `scripts/validate.sh` | `helm lint --strict` + `helm template` (our chart, every values combination, and the pinned platform charts) + `kubeconform -strict` + `promtool check/test rules` + `amtool check-config` |
+| `Jenkinsfile` | Runs `validate.sh`'s four steps for every branch, each in its pinned image (Jenkins job `seatlock-gitops`) |
 
 ## Chart design in one screen
 - **Images**: `<global.image.registry>/<prefix>/<name>:<global.image.tag>`. The tag is always a commit sha, never
@@ -49,11 +55,34 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
   topics; the MinIO bucket is created by a PostSync hook. No seed data and no cache flush: every environment starts
   empty except the bootstrap admin.
 - **NetworkPolicies** (default deny + the real flows) behind `networkPolicy.enabled`: off on minikube, whose CNI
-  does not enforce them, and on for k3s. ServiceMonitors behind `serviceMonitor.enabled` (P15).
+  does not enforce them, and on for k3s.
+
+## Monitoring in one screen (P15)
+- **Metrics:** kube-prometheus-stack scrapes the five services' `/actuator/prometheus` (ServiceMonitor `seatlock`),
+  exporters for PostgreSQL (read-only role `seatlock_monitor`), Redis and Kafka (`infra.exporters`), kube-state-metrics,
+  node-exporter, the kubelet/cAdvisor and itself. Off, with reasons in the values file: minikube's control plane
+  (bound to 127.0.0.1, permanently down) and the API server (the largest series source, not ours to operate).
+- **Sized for a 7 GiB node:** one replica each, 30 s scrapes, Prometheus 2 days / 1.5 GB, Loki 48 h, no Loki caches,
+  gateway or canary, Alloy as one non-root Deployment that tails logs through the API (no hostPath).
+- **Alerts** (`templates/monitoring/prometheusrule.yaml`, `monitoring.rules.enabled`): availability (service down or
+  missing, Redis down, breaker not closed, rate limiter failing open), RED (5xx ratio, p95 per service and per gateway
+  route, checkout p95), messaging (outbox age, dead letters, consumer lag, refunds), Kubernetes (restarts, OOMKilled,
+  HPA at max or without metrics, disk, PVC). Every alert has `severity`, `summary`, `description` and a `runbook_url`
+  (seatlock `docs/runbooks.md`). Alertmanager sends FIRING and RESOLVED to Slack #seatlock-alerts with the bot token
+  from the Secret `alertmanager-slack`.
+- **Dashboards** (`dashboards/*.json`, `monitoring.dashboards.enabled`): Overview (RED), Booking business, JVM,
+  Kafka & outbox, Infrastructure, Logs by correlationId. The template refuses invalid JSON and duplicate uids.
+- **Logs:** Alloy ships seatlock-dev's and ingress-nginx's pod logs to Loki; labels are only namespace, app,
+  container, pod and level, while `correlationId` and `logger` are structured metadata (one stream per request id
+  would explode the index).
+- **Secrets:** `grafana-admin`, `alertmanager-slack` (namespace monitoring) and `seatlock-db-monitor` (seatlock-dev),
+  created by `seatlock/scripts/monitoring-secrets.sh`; never in git.
+- **Grafana:** https://grafana.seatlock.local (anonymous access and sign-up off). Prometheus and Alertmanager have no
+  Ingress: `kubectl -n monitoring port-forward svc/prometheus-operated 9090` / `svc/alertmanager-operated 9093`.
 
 ## Check a change
 ```bash
-scripts/validate.sh          # uses helm/kubeconform from PATH, else their pinned images
+scripts/validate.sh          # all four steps; tools from PATH, else their pinned images
 ```
 
 ## ArgoCD admin password
