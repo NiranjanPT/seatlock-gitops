@@ -62,8 +62,28 @@ app_field() { sed -n "s/^[[:space:]]*\(-[[:space:]]*\)\{0,1\}$2:[[:space:]]*//p"
 # The values file an Application takes from this repository ($values/<path>)
 app_values() { sed -n 's/^[[:space:]]*-[[:space:]]*\$values\///p' "$1" | head -1; }
 
+# fetch_chart <repo> <chart> <version>: the pinned chart into $OUT/charts, up to 3 attempts. GitHub's release-asset
+# downloads (where these charts live) time out now and then; that turned CI red 5 times on 7 Dec (P15 F24). Only
+# network/timeout errors are retried: a wrong version or chart name fails at once.
+fetch_chart() {
+    attempt=1
+    while :; do
+        if run_helm pull "$2" --repo "$1" --version "$3" -d "$OUT/charts" >"$OUT/charts/pull.log" 2>&1; then
+            return 0
+        fi
+        if [ "$attempt" -ge 3 ] || ! grep -qiE 'deadline exceeded|timeout|timed out|connection (reset|refused)|EOF|TLS handshake|50[234]' "$OUT/charts/pull.log"; then
+            cat "$OUT/charts/pull.log" >&2
+            echo "fetch_chart: $2 $3 failed (attempt $attempt)" >&2
+            return 1
+        fi
+        echo "   download of $2 $3 failed (attempt $attempt: $(head -c 120 "$OUT/charts/pull.log")...), retrying in $((attempt * 10)) s"
+        sleep $((attempt * 10))
+        attempt=$((attempt + 1))
+    done
+}
+
 render() {
-    rm -rf "$OUT" && mkdir -p "$OUT/rules" "$OUT/alertmanager"
+    rm -rf "$OUT" && mkdir -p "$OUT/rules" "$OUT/alertmanager" "$OUT/charts"
     echo "$CASES" | while IFS='|' read -r name args; do
         echo "== $name: helm lint --strict + helm template"
         # shellcheck disable=SC2086 # $args is a list of arguments on purpose
@@ -80,7 +100,8 @@ render() {
         repo=$(app_field "$f" repoURL); chart=$(app_field "$f" chart); version=$(app_field "$f" targetRevision)
         release=$(app_field "$f" releaseName); values=$(app_values "$f")
         echo "== platform $app: $chart $version ($repo), values $values"
-        run_helm template "$release" "$chart" --repo "$repo" --version "$version" -n monitoring \
+        fetch_chart "$repo" "$chart" "$version"
+        run_helm template "$release" "$OUT/charts/$chart-$version.tgz" -n monitoring \
             -f "$values" --include-crds --kube-version "$K8S_VERSION" >"$OUT/platform-$app.yaml"
         echo "   $(grep -c '^kind:' "$OUT/platform-$app.yaml") objects"
     done
