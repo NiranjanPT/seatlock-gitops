@@ -195,6 +195,18 @@ grafana:
     existingSecret: grafana-admin
     userKey: admin-user
     passwordKey: admin-password
+  # Grafana's own /metrics sits behind the public Ingress: without auth it exposed the exact version and user counts
+  # to anyone (P15 F21). Basic auth from the Secret grafana-metrics (seatlock/scripts/monitoring-secrets.sh); the
+  # ServiceMonitor below scrapes with the same Secret.
+  envValueFrom:
+    GF_METRICS_BASIC_AUTH_USERNAME:
+      secretKeyRef: {name: grafana-metrics, key: username}
+    GF_METRICS_BASIC_AUTH_PASSWORD:
+      secretKeyRef: {name: grafana-metrics, key: password}
+  serviceMonitor:
+    basicAuth:
+      username: {name: grafana-metrics, key: username}
+      password: {name: grafana-metrics, key: password}
   # Dashboards and datasources are code (ConfigMaps picked up by the sidecars), so Grafana keeps no state worth a
   # volume: a restart loses only UI preferences.
   persistence:
