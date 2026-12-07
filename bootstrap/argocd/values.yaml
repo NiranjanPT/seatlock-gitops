@@ -54,9 +54,11 @@ applicationSet:
   replicas: 0
 
 controller:
+  # 1 Gi since P15 (F22): idle ~245 Mi, but diffing kube-prometheus-stack (its CRDs are hundreds of KiB each, applied
+  # server-side) pushed it past 512 Mi; it was OOMKilled 6 times during the monitoring syncs
   resources:
-    requests: {cpu: 100m, memory: 256Mi}
-    limits: {cpu: "1", memory: 512Mi}
+    requests: {cpu: 100m, memory: 384Mi}
+    limits: {cpu: "1", memory: 1Gi}
 repoServer:
   resources:
     requests: {cpu: 50m, memory: 128Mi}
