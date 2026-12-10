@@ -9,14 +9,12 @@ global:
     # with the instance profile through its ECR credential provider: no pull secret.
     registry: 969788248493.dkr.ecr.ap-southeast-2.amazonaws.com
     # Set only by the manual prod approval in the pipeline (seatlock-lib prodApproval -> gitopsBump prod)
-    tag: "72a02cd"
+    tag: "baea583"
   imagePullSecrets: []
-
 # The Elastic IP's sslip.io name (Terraform output public_url; `make aws-status` warns if they differ). Everything
 # browser-facing derives from it: the Ingress host, the CSP (wss://), CORS and WebSocket origins, and the refresh
 # cookie's Secure flag (https). The S3 bucket's CORS origin is the same value, from Terraform.
 publicUrl: https://54-253-95-49.sslip.io
-
 s3:
   # Real S3: no endpoint override; catalog-service gets credentials from the instance profile (IMDSv2)
   endpoint: ""
@@ -26,18 +24,15 @@ s3:
   bucket: seatlock-posters-969788248493
   region: ap-southeast-2
   pathStyle: false
-
 secrets:
   s3:
     # No static S3 keys on AWS
     name: ""
-
 apps:
   gateway:
     env:
       # No API docs in prod
       SPRINGDOC_ENABLED: "false"
-
 ingress:
   # k3s ships Traefik (configured by seatlock-gitops bootstrap/k3s/traefik-config.yaml, applied by Ansible)
   className: traefik
@@ -54,13 +49,11 @@ ingress:
     enabled: true
     # le-staging while a new host is being set up (no rate limits, untrusted certificate), then le (Let's Encrypt)
     certResolver: le-staging
-
 infra:
   # In the cluster on the node (cost: no RDS/ElastiCache/MSK): PostgreSQL, Redis, Kafka, Mailpit (the saga's emails
   # stay real end to end; its inbox only by port-forward). Real S3 instead of MinIO.
   minio:
     enabled: false
-
 # k3s enforces NetworkPolicy (its built-in kube-router policy controller): default deny + SeatLock's flows
 networkPolicy:
   enabled: true
@@ -82,7 +75,6 @@ networkPolicy:
         - ipBlock: {cidr: 52.95.128.0/21}
       ports:
         - {protocol: TCP, port: 443}
-
 # Monitoring on AWS is off (P16: memory on the 8 GiB node). To turn it on: Ansible -e aws_monitoring=true (the slim
 # kube-prometheus-stack, argocd/aws/optional/monitoring.yaml), then here serviceMonitor.enabled, monitoring.rules and
 # networkPolicy.monitoringNamespace: monitoring (+ the monitoring Secrets, scripts/monitoring-secrets.sh).
