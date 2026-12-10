@@ -47,8 +47,9 @@ ingress:
     annotations: {}
   traefik:
     enabled: true
-    # le-staging while a new host is being set up (no rate limits, untrusted certificate), then le (Let's Encrypt)
-    certResolver: le-staging
+    # le-staging while a new host is being set up (no rate limits, untrusted certificate), then le (Let's Encrypt
+    # production, trusted). A new host (aws-destroy + aws-up = new Elastic IP) starts again with le-staging.
+    certResolver: le
 infra:
   # In the cluster on the node (cost: no RDS/ElastiCache/MSK): PostgreSQL, Redis, Kafka, Mailpit (the saga's emails
   # stay real end to end; its inbox only by port-forward). Real S3 instead of MinIO.
