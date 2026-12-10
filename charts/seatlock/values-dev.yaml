@@ -10,7 +10,7 @@ global:
     # minikube's --insecure-registry=nexus:8092 for this one name only).
     registry: nexus:8092
     # Set by the Jenkins pipeline on every green main build (seatlock-lib gitopsBump): the commit sha.
-    tag: "a5dfc5d"
+    tag: "baea583"
   # Read-only Nexus user seatlock-pull (created by seatlock/scripts/k8s-secrets.sh, never in git)
   imagePullSecrets:
     - seatlock-registry
