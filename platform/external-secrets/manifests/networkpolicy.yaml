@@ -1,0 +1,44 @@
+# What the operator may talk to. It holds the cluster's most powerful read access (every Secret, and the node's AWS
+# role), so nothing may connect to it, and it may connect only to what it needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: external-secrets
+  namespace: external-secrets
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  # Nothing connects to it (no webhook, no metrics scraping on AWS); the kubelet's probes are always allowed
+  ingress: []
+  egress:
+    # The cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    # The Kubernetes API: the Service address 10.43.0.1:443 is translated to the node's own address, port 6443,
+    # before the policy sees the packet (the VPC, Terraform modules/network)
+    - to:
+        - ipBlock: {cidr: 10.60.0.0/16}
+      ports:
+        - {protocol: TCP, port: 6443}
+    # The instance profile's credentials (IMDSv2). In seatlock-prod only catalog-service has this rule too.
+    - to:
+        - ipBlock: {cidr: 169.254.169.254/32}
+      ports:
+        - {protocol: TCP, port: 80}
+    # SSM (https://ssm.ap-southeast-2.amazonaws.com). Honest limit: a NetworkPolicy knows addresses, not names, and
+    # AWS publishes no prefix list for SSM; a private SSM endpoint costs money per hour. So: https to the public
+    # internet, never to the cluster, the VPC or link-local addresses.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16]
+      ports:
+        - {protocol: TCP, port: 443}

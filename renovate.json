@@ -17,7 +17,7 @@
   "prConcurrentLimit": 5,
   "argocd": {
     "managerFilePatterns": [
-      "/^argocd/apps/.+\\.yaml$/"
+      "/^argocd/(aws/)?(apps|optional)/.+\\.yaml$/"
     ]
   },
   "customManagers": [
@@ -82,14 +82,14 @@
       "groupName": "dev infrastructure images"
     },
     {
-      "description": "The monitoring charts (argocd/apps: kube-prometheus-stack, Loki, Alloy) are pinned Helm chart versions. One PR each, never grouped: a chart bump can change CRDs or defaults. When kube-prometheus-stack moves, also move the Prometheus/Alertmanager images validate.sh tests the rules with (same versions as the chart deploys).",
+      "description": "The platform charts (argocd/apps and argocd/aws: kube-prometheus-stack, Loki, Alloy, External Secrets) are pinned Helm chart versions. One PR each, never grouped: a chart bump can change CRDs or defaults. When kube-prometheus-stack moves, also move the Prometheus/Alertmanager images validate.sh tests the rules with (same versions as the chart deploys).",
       "matchManagers": [
         "argocd"
       ],
       "groupName": null,
       "labels": [
         "dependencies",
-        "monitoring"
+        "platform"
       ]
     },
     {

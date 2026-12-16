@@ -1,0 +1,26 @@
+# External Secrets Operator (P17, AWS only): reads SSM Parameter Store with the node's instance profile and writes the
+# Kubernetes Secrets the seatlock chart names. Argo app: argocd/aws/apps/external-secrets.yaml (chart version there).
+
+# One replica is enough: if it is down, the existing Secrets stay and the apps keep running and starting; only new
+# values wait.
+replicaCount: 1
+# The chart's defaults are kept for security: non-root, read-only root filesystem, no capabilities, seccomp
+resources:
+  requests: {cpu: 10m, memory: 64Mi}
+  limits: {memory: 192Mi}
+
+# The validating webhook and the pod that manages its certificate are off: two pods fewer on the 8 GiB node.
+# The price: a wrong ExternalSecret or ClusterSecretStore is NOT rejected by ESO when it is applied (only the CRD's own
+# schema is checked). The guards instead: kubeconform in scripts/validate.sh (CI, before the merge) and the ArgoCD sync
+# status and health of each ExternalSecret (after it).
+webhook:
+  create: false
+certController:
+  create: false
+
+# Only what SeatLock uses: ExternalSecret + ClusterSecretStore. The other controllers do not run.
+processSecretStore: false
+processClusterExternalSecret: false
+processPushSecret: false
+processClusterPushSecret: false
+processClusterGenerator: false

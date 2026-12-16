@@ -1,12 +1,14 @@
 #!/bin/sh
 # Validates everything ArgoCD deploys from this repository, offline from any cluster:
 #   1. render:       `helm lint --strict` + `helm template` of the seatlock chart for every values combination we deploy
-#                    or will deploy, and of the platform charts (kube-prometheus-stack, Loki, Alloy) at the versions
-#                    pinned in argocd/apps/*.yaml with our values (monitoring/*.yaml). Also extracts SeatLock's alert
+#                    or will deploy, and of the platform charts (kube-prometheus-stack, Loki, Alloy, External Secrets)
+#                    at the versions pinned in argocd/ with our values (monitoring/, platform/). Also extracts SeatLock's alert
 #                    rules and the Alertmanager configuration for steps 3 and 4. The dashboards are checked here too:
 #                    the chart's template fails on invalid JSON, a missing uid or a uid used twice.
 #   2. check:        kubeconform -strict on everything rendered, against the Kubernetes 1.37 schemas and the CRD schemas
-#                    (ServiceMonitor, PrometheusRule, Prometheus, Alertmanager, Application), all pinned to a commit
+#                    (ServiceMonitor, PrometheusRule, Prometheus, Alertmanager, Application, ExternalSecret,
+#                    ClusterSecretStore), all pinned to a commit. For External Secrets this is THE check: its own
+#                    validating webhook is off in the cluster (platform/external-secrets/values.yaml)
 #   3. rules:        promtool check rules + promtool test rules (tests/rules/*.yaml): every alert fires on its failure,
 #                    stays quiet on the healthy case and renders the exact Slack text
 #   4. alertmanager: amtool check-config on the rendered Alertmanager configuration and its Slack template
@@ -98,14 +100,17 @@ render() {
 
     # The platform charts as ArgoCD renders them: the pinned chart version, our values file, CRDs included
     # (AWS: the optional slim stack, argocd/aws/optional/monitoring.yaml, the same chart with one more values file)
-    for f in argocd/apps/monitoring.yaml argocd/apps/loki.yaml argocd/apps/alloy.yaml argocd/aws/optional/monitoring.yaml; do
+    for f in argocd/apps/monitoring.yaml argocd/apps/loki.yaml argocd/apps/alloy.yaml argocd/aws/optional/monitoring.yaml \
+             argocd/aws/apps/external-secrets.yaml; do
         app=$(basename "$f" .yaml); case "$f" in argocd/aws/*) app="$app-aws" ;; esac
         repo=$(app_field "$f" repoURL); chart=$(app_field "$f" chart); version=$(app_field "$f" targetRevision)
         release=$(app_field "$f" releaseName); values=$(app_values "$f")
+        # The Application's destination namespace: the last `namespace:` in the file (the first is metadata's: argocd)
+        ns=$(sed -n 's/^    namespace:[[:space:]]*//p' "$f" | tail -1)
         echo "== platform $app: $chart $version ($repo), values $values"
         [ -f "$OUT/charts/$chart-$version.tgz" ] || fetch_chart "$repo" "$chart" "$version"
         # shellcheck disable=SC2086 # $values is a list of -f arguments on purpose
-        run_helm template "$release" "$OUT/charts/$chart-$version.tgz" -n monitoring \
+        run_helm template "$release" "$OUT/charts/$chart-$version.tgz" -n "$ns" \
             $values --include-crds --kube-version "$K8S_VERSION" >"$OUT/platform-$app.yaml"
         echo "   $(grep -c '^kind:' "$OUT/platform-$app.yaml") objects"
     done
@@ -134,13 +139,13 @@ check() {
     [ -d "$OUT" ] || { echo "nothing rendered: run '$0 render' first" >&2; exit 1; }
     echo "== kubeconform -strict (Kubernetes $K8S_VERSION): rendered charts + ArgoCD manifests"
     # Skipped, with the reason: CustomResourceDefinition itself. Its schema is recursive (JSONSchemaProps), so the
-    # pinned schema set has no standalone file for it. The only CRDs rendered here are the Prometheus Operator's,
-    # shipped unchanged inside the pinned kube-prometheus-stack chart; the API server validates them on apply, and
+    # pinned schema set has no standalone file for it. The only CRDs rendered here are the Prometheus Operator's
+    # and External Secrets', shipped unchanged inside their pinned charts; the API server validates them on apply, and
     # every resource that USES them (ServiceMonitor, PrometheusRule, Prometheus, Alertmanager) is checked below.
     run_kubeconform -strict -summary -output text -kubernetes-version "$K8S_VERSION" \
         -schema-location "$K8S_SCHEMAS" -schema-location "$CRD_SCHEMAS" \
         -skip CustomResourceDefinition \
-        "$OUT"/*.yaml argocd bootstrap/k3s
+        "$OUT"/*.yaml argocd bootstrap/k3s platform/external-secrets/manifests
 }
 
 rules() {
