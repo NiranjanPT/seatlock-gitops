@@ -1,7 +1,6 @@
 # SeatLock prod on AWS (P16): k3s on one EC2 instance (seatlock/infra/terraform + infra/ansible), deployed by ArgoCD
 # (argocd/aws/apps/seatlock-prod.yaml, namespace seatlock-prod). Layered over values.yaml.
-# The Secrets (seatlock-jwt, -db, -admin) are created by Ansible (role seatlock_secrets) until P17 moves them to
-# SSM Parameter Store + External Secrets.
+# The Secrets (seatlock-jwt, -db, -admin) come from SSM Parameter Store through External Secrets (P17).
 
 global:
   image:
@@ -25,9 +24,19 @@ s3:
   region: ap-southeast-2
   pathStyle: false
 secrets:
+  # Rotating one: seatlock docs/runbooks.md "Rotating a secret"; its last step adds 1 to the revision here
+  jwt:
+    revision: 1
+  db:
+    revision: 1
+  admin:
+    revision: 1
   s3:
     # No static S3 keys on AWS
     name: ""
+externalSecrets:
+  enabled: true
+  pathPrefix: /seatlock/prod
 apps:
   gateway:
     env:

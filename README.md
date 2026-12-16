@@ -19,7 +19,7 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
 | `charts/seatlock/` | The Helm chart: the five Spring services + the nginx web front end, and (dev) PostgreSQL, Redis, Kafka, MinIO, Mailpit |
 | `charts/seatlock/values.yaml` | Defaults, every value documented |
 | `charts/seatlock/values-dev.yaml` | minikube: images from the local Nexus (`nexus:8092`), TLS on `seatlock.local`. **`global.image.tag` is set by CI** |
-| `charts/seatlock/values-aws.yaml` | k3s on EC2: a **skeleton** until P16 (it renders and validates; nothing deploys it yet) |
+| `charts/seatlock/values-aws.yaml` | prod, k3s on EC2: ECR images, Traefik, NetworkPolicy, External Secrets. **`global.image.tag` is set by the prod approval in CI** |
 | `argocd/root.yaml` | App of apps, applied once by `make argocd-up`; syncs everything in `argocd/apps/` |
 | `argocd/apps/seatlock-dev.yaml` | The chart + `values-dev.yaml` → namespace `seatlock-dev` |
 | `argocd/apps/monitoring.yaml` | kube-prometheus-stack (pinned chart) + `monitoring/kube-prometheus-stack.yaml` → namespace `monitoring` (release `monitoring`) |
@@ -27,6 +27,8 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
 | `monitoring/` | The platform's values: what is scraped, retention, Alertmanager routing to Slack, Grafana (login only from a Secret) |
 | `charts/seatlock/templates/monitoring/`, `charts/seatlock/dashboards/` | SeatLock's alert rules (PrometheusRule, each with a runbook link) and six Grafana dashboards (JSON → ConfigMaps) |
 | `tests/rules/` | `promtool test rules`: each alert fires on its failure, stays quiet when healthy, renders the exact Slack text |
+| `argocd/aws/` | The same pattern for AWS: `root.yaml` (applied by Ansible) → `apps/` (`external-secrets`, `seatlock-prod`); `optional/` = monitoring, off |
+| `platform/external-secrets/` | External Secrets Operator on AWS: chart values, the ClusterSecretStore (SSM Parameter Store, instance profile) and its NetworkPolicy |
 | `bootstrap/argocd/` | ArgoCD's own Helm values and pinned chart version (`versions.env`) |
 | `scripts/validate.sh` | `helm lint --strict` + `helm template` (our chart, every values combination, and the pinned platform charts) + `kubeconform -strict` + `promtool check/test rules` + `amtool check-config` |
 | `Jenkinsfile` | Runs `validate.sh`'s four steps for every branch, each in its pinned image (Jenkins job `seatlock-gitops`) |
@@ -39,8 +41,12 @@ seatlock (app repo) ──Jenkins: build, test, scan, push images to Nexus──
   - `s3.publicEndpoint` → presigned poster URLs (catalog), the CSP, and the S3 ingress host;
   - `allowedOrigins` (default `publicUrl`) → gateway CORS, booking's WebSocket origins, and MinIO's CORS.
 - **Secrets are never in git.** The chart only names existing Secrets (`seatlock-jwt`, `seatlock-db`, `seatlock-s3`,
-  `seatlock-admin`, `seatlock-registry`, `seatlock-tls`), created by `seatlock/scripts/k8s-secrets.sh` and
-  `k8s-tls.sh`; External Secrets replaces them in P17.
+  `seatlock-admin`, `seatlock-registry`, `seatlock-tls`). On minikube `seatlock/scripts/k8s-secrets.sh` and
+  `k8s-tls.sh` create them; on AWS (`externalSecrets.enabled`) External Secrets fills them from SSM Parameter Store.
+  - After a value changed, `secrets.<name>.revision` + 1 rolls exactly the services that use it (seatlock
+    `docs/runbooks.md`, "Rotating a secret").
+  - ESO's validating webhook is off: a wrong ExternalSecret or ClusterSecretStore is **not rejected at admission**.
+    `scripts/validate.sh` (kubeconform) and the ArgoCD sync status are the guard.
 - **Hardening**:
   - non-root (uid 10001 Java, 101 nginx), read-only root filesystem with `emptyDir` for what must be written,
     no capabilities, no privilege escalation, seccomp `RuntimeDefault`;

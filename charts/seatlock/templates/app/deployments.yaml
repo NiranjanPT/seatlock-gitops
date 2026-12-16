@@ -42,6 +42,12 @@ spec:
       annotations:
         # A changed ConfigMap changes this hash, and so rolls the pods (env is read only at start-up)
         checksum/env: {{ toJson $envData | sha256sum }}
+        {{- /* The revision of each Secret this pod reads (found in its own secretKeyRefs, so there is no second list) */}}
+        {{- range $key, $secret := $.Values.secrets }}
+        {{- if and $secret.name (contains (printf "name: %s\n" $secret.name) $secretEnv) }}
+        seatlock.dev/secret-{{ $key }}-revision: {{ $secret.revision | quote }}
+        {{- end }}
+        {{- end }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false

@@ -2,7 +2,7 @@
 #   values-dev.yaml  minikube (images from the local Nexus, TLS on seatlock.local, infra in the cluster)
 #   values-aws.yaml  k3s on EC2 (P16; a skeleton until then)
 # Nothing secret is ever in these files: the chart only names Secrets that exist in the namespace beforehand
-# (`secrets` below; created by seatlock/scripts/k8s-secrets.sh, External Secrets from P17).
+# (`secrets` below): created by seatlock/scripts/k8s-secrets.sh on minikube, by External Secrets on AWS.
 
 global:
   image:
@@ -38,16 +38,32 @@ s3:
   region: us-east-1
   pathStyle: true
 
-# Existing Secrets and their keys (never created by this chart)
+# Existing Secrets and their keys (the chart never contains a value).
+# `revision`: the pods read a Secret only when they start. After a Secret's value changed, add 1 here: the number is a
+# pod annotation, so ArgoCD rolls exactly the services that use that Secret, at a moment a person chose, with a commit
+# as the record. Not automatic (Reloader) on purpose: a DB password must be changed in PostgreSQL first.
 secrets:
   jwt:
     name: seatlock-jwt          # JWT_SECRET: one HS256 key for gateway, auth, catalog and booking (Decision 6)
+    revision: 1
   db:
     name: seatlock-db           # DB_USERNAME, DB_PASSWORD (also PostgreSQL's superuser in the dev infra)
+    revision: 1
   s3:
     name: seatlock-s3           # S3_ACCESS_KEY, S3_SECRET_KEY (also MinIO's root user in the dev infra)
+    revision: 1
   admin:
     name: seatlock-admin        # ADMIN_EMAIL, ADMIN_PASSWORD: the bootstrap admin (Decision 10)
+    revision: 1
+
+# External Secrets (P17): the chart renders ExternalSecrets that fill the Secrets above from SSM Parameter Store.
+# Needs the operator and its ClusterSecretStore (argocd/aws/apps/external-secrets.yaml): AWS only.
+externalSecrets:
+  enabled: false
+  storeName: aws-parameter-store
+  # <pathPrefix>/jwt-secret, db-username, db-password, admin-email, admin-password (seatlock infra/terraform/stacks/secrets)
+  pathPrefix: ""
+  refreshInterval: 1h0m0s
 
 # Where the services find their infrastructure. The defaults are the in-chart infra Services below; with
 # infra.enabled=false (managed services) point these at them.
