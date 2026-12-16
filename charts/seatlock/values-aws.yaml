@@ -30,7 +30,7 @@ secrets:
   db:
     revision: 1
   admin:
-    revision: 1
+    revision: 2
   s3:
     # No static S3 keys on AWS
     name: ""
