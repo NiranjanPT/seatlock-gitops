@@ -8,7 +8,7 @@ global:
     # with the instance profile through its ECR credential provider: no pull secret.
     registry: 969788248493.dkr.ecr.ap-southeast-2.amazonaws.com
     # Set only by the manual prod approval in the pipeline (seatlock-lib prodApproval -> gitopsBump prod)
-    tag: "42965a1"
+    tag: "cee665e"
   imagePullSecrets: []
 # The Elastic IP's sslip.io name (Terraform output public_url; `make aws-status` warns if they differ). Everything
 # browser-facing derives from it: the Ingress host, the CSP (wss://), CORS and WebSocket origins, and the refresh
